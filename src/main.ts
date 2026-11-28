@@ -32,6 +32,8 @@ type TouchHudHide = {
 type Config = {
   gamePath: string;
   lastLobbyName: string;
+  /** Pseudo in-game (wire 20 chars). */
+  playerName: string;
   lastMapId: number;
   lastGameMode: number;
   /** Multiplicateur sensibilité souris (1 = défaut packer 0.06). */
@@ -95,6 +97,7 @@ function normalizeTouchHudHide(raw: unknown): TouchHudHide {
 const DEFAULT_CONFIG: Config = {
   gamePath: "",
   lastLobbyName: "MaPartie",
+  playerName: "Player",
   lastMapId: 0, // Cathédrale (wire)
   lastGameMode: 0, // Domination
   lookSensitivity: 1,
@@ -131,6 +134,12 @@ function levelLabel(modeId: number, mapId: number): string {
 }
 
 const LOBBY_MAX_LEN = 16;
+const PLAYER_MAX_LEN = 20;
+
+function normalizePlayerName(raw: string): string {
+  const t = raw.trim() || DEFAULT_CONFIG.playerName;
+  return [...t].slice(0, PLAYER_MAX_LEN).join("");
+}
 
 const win = getCurrentWindow();
 
@@ -149,7 +158,12 @@ function mountIcon(target: Element, node: IconNode, size = 16) {
 function loadConfig(): Config {
   try {
     const raw = localStorage.getItem("bb-emu-config");
-    if (!raw) return { ...DEFAULT_CONFIG, touchHudHide: { ...DEFAULT_TOUCH_HUD_HIDE } };
+    if (!raw) {
+      return {
+        ...DEFAULT_CONFIG,
+        touchHudHide: { ...DEFAULT_TOUCH_HUD_HIDE },
+      };
+    }
     const parsed = JSON.parse(raw) as Partial<Config>;
     const sens = Number(parsed.lookSensitivity);
     return {
@@ -157,6 +171,9 @@ function loadConfig(): Config {
       lastLobbyName: String(parsed.lastLobbyName || DEFAULT_CONFIG.lastLobbyName).slice(
         0,
         LOBBY_MAX_LEN,
+      ),
+      playerName: normalizePlayerName(
+        String(parsed.playerName || DEFAULT_CONFIG.playerName),
       ),
       lastMapId: Math.max(0, Math.min(255, Number(parsed.lastMapId) || 0)),
       lastGameMode: Math.max(0, Math.min(255, Number(parsed.lastGameMode) || 0)),
@@ -166,7 +183,10 @@ function loadConfig(): Config {
       touchHudHide: normalizeTouchHudHide(parsed.touchHudHide),
     };
   } catch {
-    return { ...DEFAULT_CONFIG, touchHudHide: { ...DEFAULT_TOUCH_HUD_HIDE } };
+    return {
+      ...DEFAULT_CONFIG,
+      touchHudHide: { ...DEFAULT_TOUCH_HUD_HIDE },
+    };
   }
 }
 
@@ -254,10 +274,24 @@ app.innerHTML = `
         <p class="cfg-kicker">Partie LAN</p>
         <label class="cfg-band cfg-band-name">
           <span class="cfg-name-head">
-            <span class="cfg-band-label">Nom</span>
+            <span class="cfg-band-label">Partie</span>
             <span class="cfg-name-count" id="cfg-name-count">0/${LOBBY_MAX_LEN}</span>
           </span>
           <input id="cfg-name" type="text" maxlength="${LOBBY_MAX_LEN}" autocomplete="off" spellcheck="false" />
+        </label>
+        <label class="cfg-band cfg-band-name">
+          <span class="cfg-name-head">
+            <span class="cfg-band-label">Pseudo</span>
+            <span class="cfg-name-count" id="cfg-player-count">0/${PLAYER_MAX_LEN}</span>
+          </span>
+          <input
+            id="cfg-player"
+            type="text"
+            maxlength="${PLAYER_MAX_LEN}"
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="Pseudo joueur"
+          />
         </label>
 
         <div class="bb-lobby-select">
@@ -345,6 +379,8 @@ const btnPartyToggleLabel = document.querySelector<HTMLElement>("#btn-party-togg
 const configEl = document.querySelector<HTMLElement>("#config")!;
 const cfgName = document.querySelector<HTMLInputElement>("#cfg-name")!;
 const cfgNameCount = document.querySelector<HTMLElement>("#cfg-name-count")!;
+const cfgPlayer = document.querySelector<HTMLInputElement>("#cfg-player")!;
+const cfgPlayerCount = document.querySelector<HTMLElement>("#cfg-player-count")!;
 const cfgModeText = document.querySelector<HTMLElement>("#cfg-mode-text")!;
 const cfgMapText = document.querySelector<HTMLElement>("#cfg-map-text")!;
 const cfgModePrev = document.querySelector<HTMLButtonElement>("#cfg-mode-prev")!;
@@ -417,6 +453,7 @@ async function ensurePartyWithDraft(lobby: {
     const msg = await invoke<string>("update_party_lobby", {
       port: 7891,
       lobbyName: lobby.name,
+      playerName: normalizePlayerName(cfgPlayer.value),
       levelId: lobby.levelId,
       mapId: lobby.mapId,
       maxPlayers: 8,
@@ -433,6 +470,7 @@ async function ensurePartyWithDraft(lobby: {
   await invoke("start_party", {
     port: 7891,
     lobbyName: lobby.name,
+    playerName: normalizePlayerName(cfgPlayer.value),
     levelId: lobby.levelId,
     mapId: lobby.mapId,
     maxPlayers: 8,
@@ -467,6 +505,7 @@ async function syncLobbyInjectQuiet() {
 
 function syncNameCount() {
   cfgNameCount.textContent = `${cfgName.value.length}/${LOBBY_MAX_LEN}`;
+  cfgPlayerCount.textContent = `${cfgPlayer.value.length}/${PLAYER_MAX_LEN}`;
 }
 
 function mapsAllowedForMode(modeId: number): number[] {
@@ -542,6 +581,7 @@ function fillTouchHudUi(h: TouchHudHide) {
 
 function fillDraftFromConfig() {
   cfgName.value = (config.lastLobbyName || DEFAULT_CONFIG.lastLobbyName).slice(0, LOBBY_MAX_LEN);
+  cfgPlayer.value = normalizePlayerName(config.playerName || DEFAULT_CONFIG.playerName);
   draftModeId = MODE_OPTIONS.some((m) => m.id === config.lastGameMode)
     ? config.lastGameMode
     : 0;
@@ -717,6 +757,15 @@ cfgName.addEventListener("input", () => {
   cfgName.value = [...cfgName.value].slice(0, LOBBY_MAX_LEN).join("");
   syncNameCount();
 });
+cfgPlayer.addEventListener("input", () => {
+  cfgPlayer.value = [...cfgPlayer.value].slice(0, PLAYER_MAX_LEN).join("");
+  syncNameCount();
+});
+cfgPlayer.addEventListener("change", () => {
+  config = { ...config, playerName: normalizePlayerName(cfgPlayer.value) };
+  saveConfig(config);
+  void pushDraftIfPartyLive();
+});
 
 document.addEventListener("pointerdown", (e) => {
   if (!isConfigOpen()) return;
@@ -774,6 +823,7 @@ function persistDraft(lobby?: {
     ...config,
     gamePath: draftPath,
     lastLobbyName: L.name,
+    playerName: normalizePlayerName(cfgPlayer.value),
     lastMapId: L.mapId,
     lastGameMode: L.gameMode,
     lookSensitivity: Math.max(0.25, Math.min(3, Number(cfgLookSens.value) / 100 || 1)),
@@ -868,6 +918,7 @@ async function launchGame() {
     await invoke<string>("launch_game", {
       gamePath: config.gamePath,
       lobbyName: lobby.name,
+      playerName: normalizePlayerName(cfgPlayer.value),
       levelId: lobby.levelId,
       mapId: lobby.mapId,
       maxPlayers: 8,

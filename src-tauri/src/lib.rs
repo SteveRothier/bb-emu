@@ -16,6 +16,8 @@ use tauri::{AppHandle, Manager, State};
 #[derive(Clone)]
 struct LobbyConfig {
     host_name: String,
+    /// Pseudo joueur in-game (wire 20 octets, `pad_name20`).
+    player_name: String,
     /// Legacy dense id (logs) — stream / 0x02 = `level_load_idx`.
     level_id: u8,
     map_id: u8,
@@ -27,6 +29,7 @@ impl Default for LobbyConfig {
     fn default() -> Self {
         Self {
             host_name: "MaPartie".into(),
+            player_name: "Player".into(),
             level_id: 0, // legacy / logs (mode*6+map)
             map_id: 0,   // Cathédrale (wire map 0)
             max_players: 8,
@@ -241,6 +244,16 @@ fn normalize_lobby_name(lobby_name: &str) -> String {
     name.chars().take(16).collect::<String>()
 }
 
+fn normalize_player_name(player_name: &str) -> String {
+    let trimmed = player_name.trim();
+    let name = if trimmed.is_empty() {
+        "Player"
+    } else {
+        trimmed
+    };
+    name.chars().take(20).collect::<String>()
+}
+
 fn lobby_live_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(stub_dir(app)?.join("lobby-live.json"))
 }
@@ -257,6 +270,7 @@ fn write_lobby_live_file_ex(
     let path = lobby_live_path(app)?;
     let mut body = serde_json::json!({
         "hostName": lobby.host_name,
+        "playerName": lobby.player_name,
         "mapId": lobby.map_id,
         "modeId": lobby.game_mode,
         "maxPlayers": lobby.max_players,
@@ -293,6 +307,7 @@ fn spawn_stub(
     state: &StubState,
     port: u16,
     lobby_name: &str,
+    player_name: &str,
     level_id: u8,
     map_id: u8,
     max_players: u8,
@@ -324,6 +339,7 @@ fn spawn_stub(
     let max_players = if max_players == 0 { 8 } else { max_players };
     let cfg = LobbyConfig {
         host_name: lobby.clone(),
+        player_name: normalize_player_name(player_name),
         level_id,
         map_id,
         max_players,
@@ -404,6 +420,7 @@ fn update_party_lobby_inner(
     state: &StubState,
     port: u16,
     lobby_name: &str,
+    player_name: &str,
     level_id: u8,
     map_id: u8,
     max_players: u8,
@@ -418,6 +435,7 @@ fn update_party_lobby_inner(
     let max_players = if max_players == 0 { 8 } else { max_players };
     let cfg = LobbyConfig {
         host_name: lobby,
+        player_name: normalize_player_name(player_name),
         level_id,
         map_id,
         max_players,
@@ -433,6 +451,7 @@ fn update_party_lobby_inner(
             state,
             port,
             &cfg.host_name,
+            &cfg.player_name,
             level_id,
             map_id,
             max_players,
@@ -1168,10 +1187,16 @@ fn msg_match_start() -> Vec<u8> {
 /// Réponse SyncRequest : snapshot 0x15 (remplit la table joueurs) + état 2 + 0x6d.
 /// Le patch caméra 0x309F3E évite ConnLost 7 au respawn déclenché par 0x15.
 #[cfg(windows)]
-fn build_inject_sync_snapshot(peer_b: u32, seq_mask: u32, packed: u8) -> Vec<u8> {
+fn build_inject_sync_snapshot(
+    peer_b: u32,
+    seq_mask: u32,
+    packed: u8,
+    player_name: &str,
+) -> Vec<u8> {
+    let name = normalize_player_name(player_name);
     bundle_inject_msgs(
         &[
-            msg_snapshot("Player", 0, packed, 150),
+            msg_snapshot(&name, 0, packed, 150),
             msg_game_state(2),
             msg_match_start(),
         ],
@@ -1362,10 +1387,10 @@ fn inject_push_batch(
 /// Pas de 0x16 : avec le bypass filtre snapshot, NewPlayer AV (tables vides).
 #[cfg(windows)]
 fn build_join_inject_packets(lobby: &LobbyConfig) -> Result<Vec<Vec<u8>>, String> {
-    let player = "Player";
+    let player = normalize_player_name(&lobby.player_name);
     let ack = build_inject_ack_only(JOIN_ACK_PEER_B, JOIN_ACK_MASK);
     let packets = vec![
-        build_inject_lobby_details(lobby, player),
+        build_inject_lobby_details(lobby, &player),
         ack.clone(),
         ack,
     ];
@@ -7644,6 +7669,7 @@ fn start_party(
     state: State<'_, StubState>,
     port: u16,
     lobby_name: String,
+    player_name: Option<String>,
     level_id: Option<u8>,
     map_id: Option<u8>,
     max_players: Option<u8>,
@@ -7653,11 +7679,13 @@ fn start_party(
     let max_players = max_players.unwrap_or(8);
     let game_mode = game_mode.unwrap_or(0);
     let level_id = level_id.unwrap_or(game_mode.saturating_mul(6).saturating_add(map_id));
+    let player = player_name.unwrap_or_else(|| "Player".into());
     spawn_stub(
         &app,
         &state,
         port,
         &lobby_name,
+        &player,
         level_id,
         map_id,
         max_players,
@@ -7684,6 +7712,7 @@ fn update_party_lobby(
     state: State<'_, StubState>,
     port: Option<u16>,
     lobby_name: String,
+    player_name: Option<String>,
     level_id: Option<u8>,
     map_id: Option<u8>,
     max_players: Option<u8>,
@@ -7694,11 +7723,20 @@ fn update_party_lobby(
     let game_mode = game_mode.unwrap_or(0);
     let level_id = level_id.unwrap_or(game_mode.saturating_mul(6).saturating_add(map_id));
     let port = port.unwrap_or(7891);
+    let player = player_name.unwrap_or_else(|| {
+        state
+            .lobby
+            .lock()
+            .ok()
+            .map(|g| g.player_name.clone())
+            .unwrap_or_else(|| "Player".into())
+    });
     update_party_lobby_inner(
         &app,
         &state,
         port,
         &lobby_name,
+        &player,
         level_id,
         map_id,
         max_players,
@@ -8226,7 +8264,14 @@ fn phase_b_watcher_loop(app: AppHandle) {
                 // 1) SyncRequest 0x14 → 0x15 (table joueurs) + état 2 + 0x6d
                 // Si ClassSelect arrive sans 0x14 vu, forcer aussi le sync.
                 if (need_sync_reply || class_select.is_some()) && !sync_replied {
-                    let sync = build_inject_sync_snapshot(pb, mask, pending_packed);
+                    let player_name = app
+                        .state::<StubState>()
+                        .lobby
+                        .lock()
+                        .ok()
+                        .map(|g| g.player_name.clone())
+                        .unwrap_or_else(|| "Player".into());
+                    let sync = build_inject_sync_snapshot(pb, mask, pending_packed, &player_name);
                     let ack = build_inject_ack_only(pb, mask);
                     let batch = [sync, ack.clone(), ack];
                     match inject_push_batch(inj.process.0, inj.cave, &batch) {
@@ -8345,6 +8390,7 @@ fn launch_game(
     state: State<'_, StubState>,
     game_path: String,
     lobby_name: Option<String>,
+    player_name: Option<String>,
     level_id: Option<u8>,
     map_id: Option<u8>,
     max_players: Option<u8>,
@@ -8353,6 +8399,7 @@ fn launch_game(
     let lobby = {
         let mut guard = state.lobby.lock().map_err(|_| "lock lobby".to_string())?;
         if lobby_name.is_some()
+            || player_name.is_some()
             || level_id.is_some()
             || map_id.is_some()
             || game_mode.is_some()
@@ -8361,6 +8408,9 @@ fn launch_game(
             let next = LobbyConfig {
                 host_name: normalize_lobby_name(
                     lobby_name.as_deref().unwrap_or(&guard.host_name),
+                ),
+                player_name: normalize_player_name(
+                    player_name.as_deref().unwrap_or(&guard.player_name),
                 ),
                 level_id: level_id.unwrap_or(guard.level_id),
                 map_id: map_id.unwrap_or(guard.map_id),
@@ -8395,6 +8445,7 @@ fn launch_all(
     state: State<'_, StubState>,
     port: u16,
     lobby_name: String,
+    player_name: Option<String>,
     game_path: String,
     level_id: Option<u8>,
     map_id: Option<u8>,
@@ -8405,6 +8456,7 @@ fn launch_all(
     let max_players = max_players.unwrap_or(8);
     let game_mode = game_mode.unwrap_or(0);
     let level_id = level_id.unwrap_or(game_mode.saturating_mul(6).saturating_add(map_id));
+    let player = player_name.unwrap_or_else(|| "Player".into());
     // Toujours (re)démarrer le stub avec la sélection courante — ne pas
     // réutiliser un Node déjà lancé avec une ancienne carte/mode.
     spawn_stub(
@@ -8412,6 +8464,7 @@ fn launch_all(
         &state,
         port,
         &lobby_name,
+        &player,
         level_id,
         map_id,
         max_players,
@@ -8477,6 +8530,7 @@ pub fn run() {
                         &state,
                         7891,
                         &lobby.host_name,
+                        &lobby.player_name,
                         lobby.level_id,
                         lobby.map_id,
                         lobby.max_players,
@@ -8530,7 +8584,7 @@ mod inject_stub {
 
     #[test]
     fn sync_snapshot_fits_slot() {
-        let pkt = super::build_inject_sync_snapshot(1, 0b1111, 0x01);
+        let pkt = super::build_inject_sync_snapshot(1, 0b1111, 0x01, "Player");
         assert!(
             pkt.len() <= super::INJECT_SLOT_SIZE as usize,
             "sync snapshot trop grand {}",
