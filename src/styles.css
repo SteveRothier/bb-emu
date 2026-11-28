@@ -698,6 +698,81 @@ body,
   text-shadow: 0 1px 6px rgba(0, 0, 0, 0.7);
 }
 
+.cfg-lang {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 2px 0 4px;
+}
+
+.cfg-lang-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 10px 14px;
+  background: rgba(28, 34, 16, 0.88);
+  border: 1px solid rgba(184, 201, 138, 0.28);
+}
+
+.cfg-lang-row {
+  display: grid;
+  gap: 10px 12px;
+  justify-items: center;
+}
+
+.cfg-lang-row-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  max-width: 48%;
+  margin-inline: auto;
+}
+
+.cfg-lang-row-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.cfg-lang-flag {
+  appearance: none;
+  border: 2px solid transparent;
+  padding: 2px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+  line-height: 0;
+  border-radius: 0;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.cfg-lang-face {
+  display: block;
+  width: 54px;
+  height: 36px;
+  border: 1px solid #1a120c;
+  box-shadow: 0 3px 0 #1a120c;
+  background: #111;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.cfg-lang-face svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.cfg-lang-flag:hover .cfg-lang-face {
+  box-shadow: 0 3px 0 #1a120c, 0 0 0 1px rgba(242, 235, 227, 0.35);
+}
+
+.cfg-lang-flag:focus-visible {
+  outline: none;
+  border-color: #fff;
+}
+
+.cfg-lang-flag.is-active {
+  border-color: #fff;
+  box-shadow: 0 0 0 1px #fff, 0 0 10px rgba(255, 255, 255, 0.45);
+}
+
 .cfg-band-sens input[type="range"] {
   flex: 1;
   min-width: 0;

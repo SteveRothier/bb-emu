@@ -23,6 +23,8 @@ struct LobbyConfig {
     map_id: u8,
     max_players: u8,
     game_mode: u8,
+    /// Index langue jeu (0=EN … 9=RU), écrit dans `settings.dat+0x3D` au lancement.
+    language: u8,
 }
 
 impl Default for LobbyConfig {
@@ -34,6 +36,7 @@ impl Default for LobbyConfig {
             map_id: 0,   // Cathédrale (wire map 0)
             max_players: 8,
             game_mode: 0, // Domination
+            language: 0,  // English
         }
     }
 }
@@ -337,6 +340,12 @@ fn spawn_stub(
     }
     let lobby = normalize_lobby_name(lobby_name);
     let max_players = if max_players == 0 { 8 } else { max_players };
+    let language = state
+        .lobby
+        .lock()
+        .ok()
+        .map(|g| normalize_game_language(g.language))
+        .unwrap_or(0);
     let cfg = LobbyConfig {
         host_name: lobby.clone(),
         player_name: normalize_player_name(player_name),
@@ -344,6 +353,7 @@ fn spawn_stub(
         map_id,
         max_players,
         game_mode,
+        language,
     };
 
     let stopped = stop_node_on_udp_port(port);
@@ -433,6 +443,12 @@ fn update_party_lobby_inner(
 
     let lobby = normalize_lobby_name(lobby_name);
     let max_players = if max_players == 0 { 8 } else { max_players };
+    let language = state
+        .lobby
+        .lock()
+        .ok()
+        .map(|g| normalize_game_language(g.language))
+        .unwrap_or(0);
     let cfg = LobbyConfig {
         host_name: lobby,
         player_name: normalize_player_name(player_name),
@@ -440,6 +456,7 @@ fn update_party_lobby_inner(
         map_id,
         max_players,
         game_mode,
+        language,
     };
 
     let level_idx = try_resolve_level_table_idx_live(&cfg)
@@ -578,8 +595,13 @@ fn launch_store_app(app: &AppHandle, lobby: &LobbyConfig) -> Result<(), String> 
     append_log(
         app,
         &format!(
-            "lancement Store: {target} lobby={} level={} map={} mode={} max={}",
-            lobby.host_name, lobby.level_id, lobby.map_id, lobby.game_mode, lobby.max_players
+            "lancement Store: {target} lobby={} level={} map={} mode={} max={} lang={}",
+            lobby.host_name,
+            lobby.level_id,
+            lobby.map_id,
+            lobby.game_mode,
+            lobby.max_players,
+            lobby.language
         ),
     );
     let detail = launch_store_process(lobby)?;
@@ -4819,12 +4841,11 @@ const CAMVIEW_ID_Z_B_ORIG: [u8; 11] =
 const CAMVIEW_ID_Z_B_ARM: [u8; 11] =
     [0xC7, 0x84, 0x24, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
 
-/// LocalState `settings.dat+0x4E` = gyro (jamais WindowsApps).
-fn clear_settings_gyro_flag() -> Result<&'static str, String> {
+/// LocalState `settings.dat` (jamais WindowsApps).
+fn find_localstate_settings_dat() -> Result<PathBuf, String> {
     let local = std::env::var("LOCALAPPDATA").map_err(|_| "LOCALAPPDATA manquant".to_string())?;
     let packages = PathBuf::from(local).join("Packages");
     let rd = fs::read_dir(&packages).map_err(|e| format!("Packages: {e}"))?;
-    let mut settings = None;
     for e in rd.flatten() {
         let name = e.file_name();
         let name = name.to_string_lossy();
@@ -4833,19 +4854,52 @@ fn clear_settings_gyro_flag() -> Result<&'static str, String> {
         }
         let p = e.path().join("LocalState").join("settings.dat");
         if p.is_file() {
-            settings = Some(p);
-            break;
+            return Ok(p);
         }
     }
-    let path = settings.ok_or_else(|| "settings.dat LocalState introuvable".to_string())?;
+    Err("settings.dat LocalState introuvable".to_string())
+}
+
+/// Stream packé : `+0x3D` = langue u32 LE (0=EN … 9=RU). Gyro objet `+0x4E` → fichier `+0x43`.
+const SETTINGS_LANG_OFF: usize = 0x3D;
+const SETTINGS_GYRO_OFF: usize = 0x43;
+
+fn normalize_game_language(language: u8) -> u8 {
+    if language > 9 {
+        0
+    } else {
+        language
+    }
+}
+
+/// Écrit la langue jeu dans LocalState `settings.dat` (avant lancement).
+fn apply_settings_language(language: u8) -> Result<&'static str, String> {
+    let lang = normalize_game_language(language);
+    let path = find_localstate_settings_dat()?;
     let mut data = fs::read(&path).map_err(|e| format!("lecture settings.dat: {e}"))?;
-    if data.len() < 0x4F {
+    if data.len() < SETTINGS_LANG_OFF + 4 {
         return Err(format!("settings.dat trop court ({})", data.len()));
     }
-    if data[0x4E] == 0 {
+    let bytes = u32::from(lang).to_le_bytes();
+    if data[SETTINGS_LANG_OFF..SETTINGS_LANG_OFF + 4] == bytes {
+        return Ok("déjà appliqué");
+    }
+    data[SETTINGS_LANG_OFF..SETTINGS_LANG_OFF + 4].copy_from_slice(&bytes);
+    fs::write(&path, &data).map_err(|e| format!("écriture settings.dat: {e}"))?;
+    Ok("ok")
+}
+
+/// LocalState `settings.dat` gyro (packed stream, jamais WindowsApps).
+fn clear_settings_gyro_flag() -> Result<&'static str, String> {
+    let path = find_localstate_settings_dat()?;
+    let mut data = fs::read(&path).map_err(|e| format!("lecture settings.dat: {e}"))?;
+    if data.len() < SETTINGS_GYRO_OFF + 1 {
+        return Err(format!("settings.dat trop court ({})", data.len()));
+    }
+    if data[SETTINGS_GYRO_OFF] == 0 {
         return Ok("déjà 0");
     }
-    data[0x4E] = 0;
+    data[SETTINGS_GYRO_OFF] = 0;
     fs::write(&path, &data).map_err(|e| format!("écriture settings.dat: {e}"))?;
     Ok("cleared")
 }
@@ -7378,6 +7432,17 @@ fn wants_store_launch(game_path: &str) -> bool {
 }
 
 fn launch_game_exe(app: &AppHandle, game_path: &str, lobby: &LobbyConfig) -> Result<(), String> {
+    match apply_settings_language(lobby.language) {
+        Ok(msg) => append_log(
+            app,
+            &format!(
+                "langue jeu={} ({msg})",
+                normalize_game_language(lobby.language)
+            ),
+        ),
+        Err(e) => append_log(app, &format!("langue settings.dat: {e}")),
+    }
+
     let path = Path::new(game_path);
     // Copie locale ou chemin vide : le paquet Store, via shell:AppsFolder.
     if wants_store_launch(game_path) {
@@ -8395,6 +8460,7 @@ fn launch_game(
     map_id: Option<u8>,
     max_players: Option<u8>,
     game_mode: Option<u8>,
+    language: Option<u8>,
 ) -> Result<String, String> {
     let lobby = {
         let mut guard = state.lobby.lock().map_err(|_| "lock lobby".to_string())?;
@@ -8404,6 +8470,7 @@ fn launch_game(
             || map_id.is_some()
             || game_mode.is_some()
             || max_players.is_some()
+            || language.is_some()
         {
             let next = LobbyConfig {
                 host_name: normalize_lobby_name(
@@ -8423,6 +8490,7 @@ fn launch_game(
                     }
                 },
                 game_mode: game_mode.unwrap_or(guard.game_mode),
+                language: normalize_game_language(language.unwrap_or(guard.language)),
             };
             *guard = next;
         }
@@ -8431,8 +8499,13 @@ fn launch_game(
     append_log(
         &app,
         &format!(
-            "launch_game lobby={} level={} map={} mode={} max={}",
-            lobby.host_name, lobby.level_id, lobby.map_id, lobby.game_mode, lobby.max_players
+            "launch_game lobby={} level={} map={} mode={} max={} lang={}",
+            lobby.host_name,
+            lobby.level_id,
+            lobby.map_id,
+            lobby.game_mode,
+            lobby.max_players,
+            lobby.language
         ),
     );
     launch_game_exe(&app, &game_path, &lobby)?;
@@ -8451,14 +8524,20 @@ fn launch_all(
     map_id: Option<u8>,
     max_players: Option<u8>,
     game_mode: Option<u8>,
+    language: Option<u8>,
 ) -> Result<String, String> {
     let map_id = map_id.unwrap_or(0);
     let max_players = max_players.unwrap_or(8);
     let game_mode = game_mode.unwrap_or(0);
     let level_id = level_id.unwrap_or(game_mode.saturating_mul(6).saturating_add(map_id));
     let player = player_name.unwrap_or_else(|| "Player".into());
+    let language = normalize_game_language(language.unwrap_or(0));
     // Toujours (re)démarrer le stub avec la sélection courante — ne pas
     // réutiliser un Node déjà lancé avec une ancienne carte/mode.
+    {
+        let mut guard = state.lobby.lock().map_err(|_| "lock lobby".to_string())?;
+        guard.language = language;
+    }
     spawn_stub(
         &app,
         &state,

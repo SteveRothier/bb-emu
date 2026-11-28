@@ -15,6 +15,8 @@ import {
 } from "lucide";
 import type { IconNode } from "lucide";
 import mapsModes from "../bb-mp-stub/maps-modes.json";
+import { flagSvg } from "./flags";
+import { uiDict, type HudKey, type UiDict } from "./i18n";
 import "./styles.css";
 
 /** Options « cacher » HUD tactile (bitmask côté Rust). */
@@ -34,12 +36,41 @@ type Config = {
   lastLobbyName: string;
   /** Pseudo in-game (wire 20 chars). */
   playerName: string;
+  /** Index langue jeu (0=EN … 9=RU), défaut English. */
+  gameLanguage: number;
   lastMapId: number;
   lastGameMode: number;
   /** Multiplicateur sensibilité souris (1 = défaut packer 0.06). */
   lookSensitivity: number;
   touchHudHide: TouchHudHide;
 };
+
+/** Ordre d’affichage = écran Langue in-game ; `id` = index natif settings.dat. */
+const GAME_LANGUAGES: { id: number; label: string; code: string; flag: string }[] = [
+  { id: 0, label: "English", code: "EN", flag: "en" },
+  { id: 1, label: "Français", code: "FR", flag: "fr" },
+  { id: 3, label: "Italiano", code: "IT", flag: "it" },
+  { id: 2, label: "Deutsch", code: "DE", flag: "de" },
+  { id: 4, label: "Español", code: "ES", flag: "es" },
+  { id: 5, label: "Português", code: "PT", flag: "pt" },
+  { id: 7, label: "日本語", code: "JA", flag: "ja" },
+  { id: 6, label: "中文", code: "ZH", flag: "zh" },
+  { id: 8, label: "한국어", code: "KO", flag: "ko" },
+  { id: 9, label: "Русский", code: "RU", flag: "ru" },
+];
+
+/** Grille drapeaux comme le menu in-game (2 / 4 / 4). */
+const LANG_FLAG_ROWS: string[][] = [
+  ["en", "fr"],
+  ["it", "de", "es", "pt"],
+  ["ja", "zh", "ko", "ru"],
+];
+
+function normalizeGameLanguage(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0 || n > 9) return 0;
+  return n;
+}
 
 /** Défaut = config actuelle (sticks/œil/viseur/saut/tir/anim ; sprint+demi-tour visibles). */
 const DEFAULT_TOUCH_HUD_HIDE: TouchHudHide = {
@@ -66,17 +97,6 @@ const TOUCH_HUD_BITS = {
 
 const TOUCH_HUD_KEYS = Object.keys(TOUCH_HUD_BITS) as (keyof TouchHudHide)[];
 
-const TOUCH_HUD_LABELS: Record<keyof TouchHudHide, string> = {
-  walk: "Déplacement",
-  look: "Regard / œil",
-  ads: "Viseur",
-  jump: "Saut",
-  shoot: "Tir",
-  anim: "Anim",
-  sprint: "Sprint",
-  sweep: "Demi-tour",
-};
-
 function touchHudMask(h: TouchHudHide): number {
   let m = 0;
   for (const k of TOUCH_HUD_KEYS) {
@@ -98,6 +118,7 @@ const DEFAULT_CONFIG: Config = {
   gamePath: "",
   lastLobbyName: "MaPartie",
   playerName: "Player",
+  gameLanguage: 0, // English
   lastMapId: 0, // Cathédrale (wire)
   lastGameMode: 0, // Domination
   lookSensitivity: 1,
@@ -127,10 +148,6 @@ const MODES_BY_MAP: Record<number, number[]> = (() => {
 
 function resolveLevelIndex(modeId: number, mapId: number): number {
   return modeId * 6 + mapId;
-}
-
-function levelLabel(modeId: number, mapId: number): string {
-  return `${labelOf(MODE_OPTIONS, modeId)} · ${labelOf(MAP_OPTIONS, mapId)}`;
 }
 
 const LOBBY_MAX_LEN = 16;
@@ -175,6 +192,9 @@ function loadConfig(): Config {
       playerName: normalizePlayerName(
         String(parsed.playerName || DEFAULT_CONFIG.playerName),
       ),
+      gameLanguage: normalizeGameLanguage(
+        parsed.gameLanguage ?? DEFAULT_CONFIG.gameLanguage,
+      ),
       lastMapId: Math.max(0, Math.min(255, Number(parsed.lastMapId) || 0)),
       lastGameMode: Math.max(0, Math.min(255, Number(parsed.lastGameMode) || 0)),
       lookSensitivity: Number.isFinite(sens)
@@ -202,15 +222,29 @@ function isStorePath(p: string): boolean {
   );
 }
 
+let currentUi: UiDict = uiDict(0);
+
+function ui(): UiDict {
+  return currentUi;
+}
+
 function shortPath(p: string): string {
-  if (!p || isStorePath(p)) return "Blitz Brigade (Store)";
+  if (!p || isStorePath(p)) return ui().storePath;
   const parts = p.replace(/\//g, "\\").split("\\");
   if (parts.length <= 2) return p;
   return `…\\${parts.slice(-2).join("\\")}`;
 }
 
-function labelOf(options: { id: number; label: string }[], id: number): string {
-  return options.find((o) => o.id === id)?.label ?? String(id);
+function mapLabel(mapId: number): string {
+  return ui().maps[mapId] ?? MAP_OPTIONS.find((m) => m.id === mapId)?.label ?? String(mapId);
+}
+
+function modeLabel(modeId: number): string {
+  return ui().modes[modeId] ?? MODE_OPTIONS.find((m) => m.id === modeId)?.label ?? String(modeId);
+}
+
+function levelLabel(modeId: number, mapId: number): string {
+  return `${modeLabel(modeId)} · ${mapLabel(mapId)}`;
 }
 
 const app = document.querySelector("#app")!;
@@ -220,8 +254,8 @@ app.innerHTML = `
     <header class="titlebar">
       <div class="titlebar-drag" data-tauri-drag-region></div>
       <div class="titlebar-controls">
-        <button class="win-btn" id="win-min" type="button" aria-label="Réduire"></button>
-        <button class="win-btn close" id="win-close" type="button" aria-label="Fermer"></button>
+        <button class="win-btn" id="win-min" type="button" aria-label="Minimize"></button>
+        <button class="win-btn close" id="win-close" type="button" aria-label="Close"></button>
       </div>
     </header>
 
@@ -236,23 +270,23 @@ app.innerHTML = `
           <div class="actions-row">
             <div class="actions bb-duo">
               <button class="bb-btn bb-duo-play" id="btn-launch" type="button" disabled>
-                <span id="play-label">Lancer</span>
+                <span id="play-label">Launch</span>
               </button>
-              <button class="bb-btn bb-duo-config" id="btn-config" type="button" aria-label="Configurer">
+              <button class="bb-btn bb-duo-config" id="btn-config" type="button" aria-label="Settings">
                 <span id="ico-config"></span>
               </button>
             </div>
           </div>
           <div class="dock-slot">
             <div class="boot-panel" id="boot-panel">
-              <span class="boot-tag" id="boot-tag">MAJ</span>
+              <span class="boot-tag" id="boot-tag">UPD</span>
               <div class="boot-bar" aria-hidden="true">
                 <div class="boot-bar-fill" id="boot-bar-fill"></div>
               </div>
             </div>
             <div class="status" id="status-row" hidden>
               <span class="status-icon" id="status-dot"></span>
-              <span id="status-text">Prêt</span>
+              <span id="status-text">Ready</span>
             </div>
           </div>
         </div>
@@ -261,27 +295,27 @@ app.innerHTML = `
 
       <aside class="config" id="config" aria-hidden="true">
         <div class="cfg-band cfg-band-path">
-          <span class="cfg-band-label">Jeu</span>
-          <button type="button" class="cfg-path-btn" id="cfg-game-btn" title="Jeu Microsoft Store">
+          <span class="cfg-band-label" id="lbl-game">Game</span>
+          <button type="button" class="cfg-path-btn" id="cfg-game-btn" title="Microsoft Store game">
             <span id="cfg-game-text"></span>
             <span id="ico-folder"></span>
           </button>
         </div>
         <button class="bb-btn bb-tan bb-sm cfg-store-btn" id="btn-store" type="button" hidden>
-          <span>Installer le jeu (Store)</span>
+          <span id="btn-store-label">Install game (Store)</span>
         </button>
 
-        <p class="cfg-kicker">Partie LAN</p>
+        <p class="cfg-kicker" id="lbl-lan">LAN party</p>
         <label class="cfg-band cfg-band-name">
           <span class="cfg-name-head">
-            <span class="cfg-band-label">Partie</span>
+            <span class="cfg-band-label" id="lbl-party">Party</span>
             <span class="cfg-name-count" id="cfg-name-count">0/${LOBBY_MAX_LEN}</span>
           </span>
           <input id="cfg-name" type="text" maxlength="${LOBBY_MAX_LEN}" autocomplete="off" spellcheck="false" />
         </label>
         <label class="cfg-band cfg-band-name">
           <span class="cfg-name-head">
-            <span class="cfg-band-label">Pseudo</span>
+            <span class="cfg-band-label" id="lbl-player">Name</span>
             <span class="cfg-name-count" id="cfg-player-count">0/${PLAYER_MAX_LEN}</span>
           </span>
           <input
@@ -290,65 +324,83 @@ app.innerHTML = `
             maxlength="${PLAYER_MAX_LEN}"
             autocomplete="off"
             spellcheck="false"
-            aria-label="Pseudo joueur"
+            aria-label="Player name"
           />
         </label>
+        <div class="cfg-lang" role="group" aria-labelledby="lbl-language">
+          <p class="cfg-kicker" id="lbl-language">Language</p>
+          <div class="cfg-lang-grid" id="cfg-language">
+            ${LANG_FLAG_ROWS.map(
+              (row) => `
+              <div class="cfg-lang-row cfg-lang-row-${row.length}">
+                ${row
+                  .map((flag) => {
+                    const lang = GAME_LANGUAGES.find((l) => l.flag === flag)!;
+                    return `<button type="button" class="cfg-lang-flag" data-lang="${lang.id}" data-flag="${lang.flag}" title="${lang.label}" aria-label="${lang.label}">
+                      <span class="cfg-lang-face">${flagSvg(lang.flag)}</span>
+                    </button>`;
+                  })
+                  .join("")}
+              </div>`,
+            ).join("")}
+          </div>
+        </div>
 
         <div class="bb-lobby-select">
           <div class="bb-cycle" data-cycle="mode">
-            <p class="bb-cycle-label">Mode de jeu</p>
+            <p class="bb-cycle-label" id="lbl-mode">Game mode</p>
             <div class="bb-cycle-row">
-              <button type="button" class="bb-cycle-arrow" id="cfg-mode-prev" aria-label="Mode précédent">
+              <button type="button" class="bb-cycle-arrow" id="cfg-mode-prev" aria-label="Previous mode">
                 <span class="bb-cycle-chevron bb-cycle-chevron-l" aria-hidden="true"></span>
               </button>
               <div class="bb-cycle-panel" id="cfg-mode-panel" role="status" aria-live="polite">
                 <span id="cfg-mode-text">Domination</span>
               </div>
-              <button type="button" class="bb-cycle-arrow" id="cfg-mode-next" aria-label="Mode suivant">
+              <button type="button" class="bb-cycle-arrow" id="cfg-mode-next" aria-label="Next mode">
                 <span class="bb-cycle-chevron bb-cycle-chevron-r" aria-hidden="true"></span>
               </button>
             </div>
           </div>
 
           <div class="bb-cycle" data-cycle="map">
-            <p class="bb-cycle-label">Carte</p>
+            <p class="bb-cycle-label" id="lbl-map">Map</p>
             <div class="bb-cycle-row">
-              <button type="button" class="bb-cycle-arrow" id="cfg-map-prev" aria-label="Carte précédente">
+              <button type="button" class="bb-cycle-arrow" id="cfg-map-prev" aria-label="Previous map">
                 <span class="bb-cycle-chevron bb-cycle-chevron-l" aria-hidden="true"></span>
               </button>
               <div class="bb-cycle-panel" id="cfg-map-panel" role="status" aria-live="polite">
-                <span id="cfg-map-text">Cathédrale</span>
+                <span id="cfg-map-text">Cathedral</span>
               </div>
-              <button type="button" class="bb-cycle-arrow" id="cfg-map-next" aria-label="Carte suivante">
+              <button type="button" class="bb-cycle-arrow" id="cfg-map-next" aria-label="Next map">
                 <span class="bb-cycle-chevron bb-cycle-chevron-r" aria-hidden="true"></span>
               </button>
             </div>
           </div>
         </div>
 
-        <p class="cfg-kicker">Souris FPS</p>
+        <p class="cfg-kicker" id="lbl-mouse">FPS mouse</p>
         <label class="cfg-band cfg-band-sens">
-          <span class="cfg-band-label">Sens.</span>
+          <span class="cfg-band-label" id="lbl-sens">Sens.</span>
           <input
             id="cfg-look-sens"
             type="range"
             min="25"
             max="300"
             step="5"
-            aria-label="Sensibilité souris"
+            aria-label="Mouse sensitivity"
           />
           <span class="cfg-sens-val" id="cfg-look-sens-val">100%</span>
         </label>
 
-        <p class="cfg-kicker">HUD tactile — cacher</p>
-        <div class="cfg-hud-grid" id="cfg-touch-hud" role="group" aria-label="Icônes HUD à cacher"></div>
+        <p class="cfg-kicker" id="lbl-hud">Touch HUD — hide</p>
+        <div class="cfg-hud-grid" id="cfg-touch-hud" role="group" aria-label="HUD icons to hide"></div>
 
         <div class="config-actions">
           <button class="bb-btn bb-tan bb-sm" id="btn-party-toggle" type="button">
-            <span id="btn-party-toggle-label">Créer</span>
+            <span id="btn-party-toggle-label">Create</span>
           </button>
           <button class="bb-btn bb-tan bb-sm" id="btn-close" type="button">
-            <span>Fermer</span>
+            <span id="btn-close-label">Close</span>
           </button>
         </div>
       </aside>
@@ -381,6 +433,19 @@ const cfgName = document.querySelector<HTMLInputElement>("#cfg-name")!;
 const cfgNameCount = document.querySelector<HTMLElement>("#cfg-name-count")!;
 const cfgPlayer = document.querySelector<HTMLInputElement>("#cfg-player")!;
 const cfgPlayerCount = document.querySelector<HTMLElement>("#cfg-player-count")!;
+const cfgLanguage = document.querySelector<HTMLElement>("#cfg-language")!;
+
+function selectedGameLanguage(): number {
+  const active = cfgLanguage.querySelector<HTMLElement>(".cfg-lang-flag.is-active");
+  return normalizeGameLanguage(active?.dataset.lang ?? 0);
+}
+
+function setLanguageUi(langId: number) {
+  const id = normalizeGameLanguage(langId);
+  cfgLanguage.querySelectorAll<HTMLElement>(".cfg-lang-flag").forEach((btn) => {
+    btn.classList.toggle("is-active", normalizeGameLanguage(btn.dataset.lang) === id);
+  });
+}
 const cfgModeText = document.querySelector<HTMLElement>("#cfg-mode-text")!;
 const cfgMapText = document.querySelector<HTMLElement>("#cfg-map-text")!;
 const cfgModePrev = document.querySelector<HTMLButtonElement>("#cfg-mode-prev")!;
@@ -400,7 +465,8 @@ for (const key of TOUCH_HUD_KEYS) {
   input.id = `cfg-hud-${key}`;
   input.dataset.hud = key;
   const span = document.createElement("span");
-  span.textContent = TOUCH_HUD_LABELS[key];
+  span.dataset.hudLabel = key;
+  span.textContent = ui().hud[key as HudKey];
   lab.append(input, span);
   cfgTouchHud.append(lab);
 }
@@ -527,14 +593,93 @@ function clampModeForMap(mapId: number, modeId: number): number {
 }
 
 function renderModeCycle() {
-  const mode = MODE_OPTIONS.find((m) => m.id === draftModeId) ?? MODE_OPTIONS[0];
-  cfgModeText.textContent = mode.label.toUpperCase();
+  cfgModeText.textContent = modeLabel(draftModeId).toUpperCase();
 }
 
 function renderMapCycle() {
   draftMapId = clampMapForMode(draftModeId, draftMapId);
-  const map = MAP_OPTIONS.find((m) => m.id === draftMapId) ?? MAP_OPTIONS[0];
-  cfgMapText.textContent = map.label.toUpperCase();
+  cfgMapText.textContent = mapLabel(draftMapId).toUpperCase();
+}
+
+function applyUiLanguage(langId: number) {
+  const id = normalizeGameLanguage(langId);
+  currentUi = uiDict(id);
+  const d = currentUi;
+  document.documentElement.lang =
+    GAME_LANGUAGES.find((l) => l.id === id)?.code.toLowerCase() ?? "en";
+
+  const winMin = document.querySelector("#win-min");
+  const winClose = document.querySelector("#win-close");
+  winMin?.setAttribute("aria-label", d.minimize);
+  winClose?.setAttribute("aria-label", d.closeWin);
+
+  const playLabel = document.querySelector("#play-label");
+  if (playLabel) playLabel.textContent = d.launch;
+  btnConfig.setAttribute("aria-label", d.configure);
+
+  const bootTag = document.querySelector("#boot-tag");
+  if (bootTag) bootTag.textContent = d.update;
+  if (!busy && !booting && statusRow.hidden) {
+    statusText.textContent = d.ready;
+  }
+
+  const lblGame = document.querySelector("#lbl-game");
+  if (lblGame) lblGame.textContent = d.game;
+  cfgGameBtn.title = d.gameStoreTitle;
+  const storeLbl = document.querySelector("#btn-store-label");
+  if (storeLbl) storeLbl.textContent = d.installStore;
+
+  const lblLan = document.querySelector("#lbl-lan");
+  if (lblLan) lblLan.textContent = d.lanParty;
+  const lblParty = document.querySelector("#lbl-party");
+  if (lblParty) lblParty.textContent = d.party;
+  const lblPlayer = document.querySelector("#lbl-player");
+  if (lblPlayer) lblPlayer.textContent = d.playerName;
+  cfgPlayer.setAttribute("aria-label", d.playerNameAria);
+
+  const lblLanguage = document.querySelector("#lbl-language");
+  if (lblLanguage) lblLanguage.textContent = d.language;
+  cfgLanguage.setAttribute("aria-label", d.languageAria);
+  cfgLanguage.querySelectorAll<HTMLElement>(".cfg-lang-flag").forEach((btn) => {
+    const lang = GAME_LANGUAGES.find(
+      (l) => l.id === normalizeGameLanguage(btn.dataset.lang),
+    );
+    if (lang) {
+      btn.title = lang.label;
+      btn.setAttribute("aria-label", lang.label);
+    }
+  });
+
+  const lblMode = document.querySelector("#lbl-mode");
+  if (lblMode) lblMode.textContent = d.gameMode;
+  cfgModePrev.setAttribute("aria-label", d.modePrev);
+  cfgModeNext.setAttribute("aria-label", d.modeNext);
+  const lblMap = document.querySelector("#lbl-map");
+  if (lblMap) lblMap.textContent = d.map;
+  cfgMapPrev.setAttribute("aria-label", d.mapPrev);
+  cfgMapNext.setAttribute("aria-label", d.mapNext);
+
+  const lblMouse = document.querySelector("#lbl-mouse");
+  if (lblMouse) lblMouse.textContent = d.mouseFps;
+  const lblSens = document.querySelector("#lbl-sens");
+  if (lblSens) lblSens.textContent = d.sens;
+  cfgLookSens.setAttribute("aria-label", d.sensAria);
+
+  const lblHud = document.querySelector("#lbl-hud");
+  if (lblHud) lblHud.textContent = d.touchHudHide;
+  cfgTouchHud.setAttribute("aria-label", d.touchHudAria);
+  for (const key of TOUCH_HUD_KEYS) {
+    const span = cfgTouchHud.querySelector<HTMLElement>(`[data-hud-label="${key}"]`);
+    if (span) span.textContent = d.hud[key as HudKey];
+  }
+
+  const closeLbl = document.querySelector("#btn-close-label");
+  if (closeLbl) closeLbl.textContent = d.closeBtn;
+
+  cfgGameText.textContent = shortPath(draftPath || config.gamePath);
+  renderModeCycle();
+  renderMapCycle();
+  syncPartyToggle();
 }
 
 function cycleMode(delta: number) {
@@ -582,6 +727,7 @@ function fillTouchHudUi(h: TouchHudHide) {
 function fillDraftFromConfig() {
   cfgName.value = (config.lastLobbyName || DEFAULT_CONFIG.lastLobbyName).slice(0, LOBBY_MAX_LEN);
   cfgPlayer.value = normalizePlayerName(config.playerName || DEFAULT_CONFIG.playerName);
+  setLanguageUi(config.gameLanguage ?? DEFAULT_CONFIG.gameLanguage);
   draftModeId = MODE_OPTIONS.some((m) => m.id === config.lastGameMode)
     ? config.lastGameMode
     : 0;
@@ -619,11 +765,9 @@ function readLobbyDraft() {
 
 function syncPartyToggle() {
   btnPartyToggle.disabled = booting || busy;
-  btnPartyToggleLabel.textContent = partyLive ? "Arrêter" : "Créer";
+  btnPartyToggleLabel.textContent = partyLive ? ui().stop : ui().create;
   btnPartyToggle.classList.toggle("is-stop", partyLive);
-  btnPartyToggle.title = partyLive
-    ? "Arrêter la partie LAN"
-    : "Créer la partie LAN avec ces réglages";
+  btnPartyToggle.title = partyLive ? ui().stopTitle : ui().createTitle;
   btnConfig.classList.toggle("is-party-live", partyLive);
 }
 
@@ -644,9 +788,11 @@ document.querySelector("#win-close")!.addEventListener("click", () => win.close(
 let config = loadConfig();
 let draftPath = config.gamePath;
 let busy = false;
+let booting = true;
 
 cfgGameText.textContent = shortPath(draftPath);
 fillDraftFromConfig();
+applyUiLanguage(config.gameLanguage);
 void pushLookSettings();
 
 cfgLookSens.addEventListener("input", () => {
@@ -666,8 +812,6 @@ void getVersion()
   .catch(() => {
     appVersionEl.textContent = "v?";
   });
-
-let booting = true;
 
 function hasGameInstalled() {
   return true;
@@ -766,6 +910,15 @@ cfgPlayer.addEventListener("change", () => {
   saveConfig(config);
   void pushDraftIfPartyLive();
 });
+cfgLanguage.addEventListener("click", (e) => {
+  const btn = (e.target as HTMLElement).closest<HTMLElement>(".cfg-lang-flag");
+  if (!btn) return;
+  const gameLanguage = normalizeGameLanguage(btn.dataset.lang);
+  setLanguageUi(gameLanguage);
+  config = { ...config, gameLanguage };
+  saveConfig(config);
+  applyUiLanguage(gameLanguage);
+});
 
 document.addEventListener("pointerdown", (e) => {
   if (!isConfigOpen()) return;
@@ -806,7 +959,7 @@ btnStore.addEventListener("click", async (e) => {
   e.stopPropagation();
   try {
     await invoke("open_game_store");
-    flashStatus("ok", "Store ouvert — reviens après l’install");
+    flashStatus("ok", ui().storeOpened);
   } catch (err) {
     flashStatus("err", shortErr(err instanceof Error ? err.message : String(err)));
   }
@@ -824,6 +977,7 @@ function persistDraft(lobby?: {
     gamePath: draftPath,
     lastLobbyName: L.name,
     playerName: normalizePlayerName(cfgPlayer.value),
+    gameLanguage: selectedGameLanguage(),
     lastMapId: L.mapId,
     lastGameMode: L.gameMode,
     lookSensitivity: Math.max(0.25, Math.min(3, Number(cfgLookSens.value) / 100 || 1)),
@@ -838,13 +992,13 @@ btnPartyToggle.addEventListener("click", async () => {
   if (busy || booting) return;
 
   if (partyLive) {
-    setStatus("busy", "Arrêt…");
+    setStatus("busy", ui().stopping);
     try {
       await invoke("stop_stub");
       partyLive = false;
       activeParty = null;
       syncPartyToggle();
-      flashStatus("ok", "Partie arrêtée");
+      flashStatus("ok", ui().partyStopped);
     } catch (err) {
       flashStatus("err", shortErr(err instanceof Error ? err.message : String(err)));
       await refreshPartyStatus();
@@ -855,7 +1009,7 @@ btnPartyToggle.addEventListener("click", async () => {
   const lobby = readLobbyDraft();
   persistDraft(lobby);
   syncStoreBtn();
-  setStatus("busy", "Création…");
+  setStatus("busy", ui().creating);
   try {
     await ensurePartyWithDraft(lobby);
     openConfig(false);
@@ -882,26 +1036,27 @@ function flashStatus(kind: "ok" | "err", message: string, ms = 2200) {
 
 function shortErr(raw: string): string {
   const msg = raw.replace(/^Error:\s*/i, "").trim();
+  const d = ui();
   if (/node/i.test(msg) && /spawn|not found|ENOENT|PATH/i.test(msg)) {
-    return "Installe Node.js puis réessaie";
+    return d.errNode;
   }
   if (/permission|access is denied|EACCES|EPERM/i.test(msg)) {
-    return "Accès refusé — relance en admin si besoin";
+    return d.errDenied;
   }
   if (/introuvable|not found|ENOENT/i.test(msg) && /jeu|exe|executable|blitz/i.test(msg)) {
-    return "Blitz Brigade introuvable — Config";
+    return d.errGameMissing;
   }
   if (/stub/i.test(msg) && /introuvable|manquant|missing/i.test(msg)) {
-    return "Stub manquant — réinstalle BB-EMU";
+    return d.errStubMissing;
   }
-  if (/déjà|already/i.test(msg)) return "Déjà en ligne";
+  if (/déjà|already/i.test(msg)) return d.errAlreadyOnline;
   if (/port/i.test(msg) && /in use|EADDRINUSE|occup/i.test(msg)) {
-    return "Une partie est déjà ouverte";
+    return d.errPartyOpen;
   }
   if (/network|fetch|ENOTFOUND|timed out|timeout|ECONN/i.test(msg)) {
-    return "Réseau indisponible";
+    return d.errNetwork;
   }
-  if (/signature|pubkey|updater/i.test(msg)) return "MAJ invalide ou corrompue";
+  if (/signature|pubkey|updater/i.test(msg)) return d.errUpdate;
   return msg.length > 42 ? `${msg.slice(0, 39)}…` : msg;
 }
 
@@ -912,7 +1067,7 @@ async function launchGame() {
   }
   const lobby = readLobbyDraft();
   persistDraft(lobby);
-  setStatus("busy", "Lancement…");
+  setStatus("busy", ui().launching);
   try {
     await ensurePartyWithDraft(lobby);
     await invoke<string>("launch_game", {
@@ -923,10 +1078,11 @@ async function launchGame() {
       mapId: lobby.mapId,
       maxPlayers: 8,
       gameMode: lobby.gameMode,
+      language: selectedGameLanguage(),
     });
     flashStatus(
       "ok",
-      `Jeu lancé · ${levelLabel(lobby.gameMode, lobby.mapId)}`,
+      `${ui().gameLaunched} · ${levelLabel(lobby.gameMode, lobby.mapId)}`,
     );
   } catch (e) {
     flashStatus("err", shortErr(e instanceof Error ? e.message : String(e)));
@@ -956,7 +1112,7 @@ async function autoDetectGame() {
       if (found !== previous) {
         config = { ...config, gamePath: found };
         saveConfig(config);
-        flashStatus("ok", previous ? "Chemin jeu mis à jour" : "Jeu détecté");
+        flashStatus("ok", previous ? ui().pathUpdated : ui().gameDetected);
       }
     } else if (previous) {
       config = { ...config, gamePath: "" };
