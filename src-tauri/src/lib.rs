@@ -749,6 +749,8 @@ fn try_patch(
     }
     // LocalState only — jamais WindowsApps.
     let _ = clear_settings_gyro_flag();
+    let _ = apply_settings_tutorials_done();
+    let _ = force_tutorials_completed_runtime(process.0, image);
     if let Ok(mut g) = FPS_LOOK_STATE.lock() {
         *g = Some((pid, image));
     }
@@ -4860,9 +4862,19 @@ fn find_localstate_settings_dat() -> Result<PathBuf, String> {
     Err("settings.dat LocalState introuvable".to_string())
 }
 
-/// Stream packé : `+0x3D` = langue u32 LE (0=EN … 9=RU). Gyro objet `+0x4E` → fichier `+0x43`.
+/// Stream packé `settings.dat` :
+/// - `+0x3D` = langue u32 LE (0=EN … 9=RU)
+/// - objet `+0x4E` gyro → fichier `+0x43`
+/// - objet `+0x55` IsShopTutorialCompleted → fichier `+0x4E`
+/// - objet `+0x56` IsArmoryTutorialCompleted → fichier `+0x4F`
 const SETTINGS_LANG_OFF: usize = 0x3D;
 const SETTINGS_GYRO_OFF: usize = 0x43;
+const SETTINGS_SHOP_TUTO_OFF: usize = 0x4E;
+const SETTINGS_ARMORY_TUTO_OFF: usize = 0x4F;
+/// Offsets dans l’objet settings (`*[image+0x99F3C0]`).
+const SETTINGS_OBJ_SHOP_TUTO: u64 = 0x55;
+const SETTINGS_OBJ_ARMORY_TUTO: u64 = 0x56;
+const SETTINGS_PTR_RVA: u32 = 0x99F3C0;
 
 fn normalize_game_language(language: u8) -> u8 {
     if language > 9 {
@@ -4902,6 +4914,59 @@ fn clear_settings_gyro_flag() -> Result<&'static str, String> {
     data[SETTINGS_GYRO_OFF] = 0;
     fs::write(&path, &data).map_err(|e| format!("écriture settings.dat: {e}"))?;
     Ok("cleared")
+}
+
+/// Marque shop + armory tutorials comme terminés dans `settings.dat` (avant lancement).
+fn apply_settings_tutorials_done() -> Result<&'static str, String> {
+    let path = find_localstate_settings_dat()?;
+    let mut data = fs::read(&path).map_err(|e| format!("lecture settings.dat: {e}"))?;
+    if data.len() < SETTINGS_ARMORY_TUTO_OFF + 1 {
+        return Err(format!("settings.dat trop court ({})", data.len()));
+    }
+    let already =
+        data[SETTINGS_SHOP_TUTO_OFF] == 1 && data[SETTINGS_ARMORY_TUTO_OFF] == 1;
+    if already {
+        return Ok("déjà ok");
+    }
+    data[SETTINGS_SHOP_TUTO_OFF] = 1;
+    data[SETTINGS_ARMORY_TUTO_OFF] = 1;
+    fs::write(&path, &data).map_err(|e| format!("écriture settings.dat: {e}"))?;
+    Ok("ok")
+}
+
+/// Force IsShop/IsArmoryTutorialCompleted = 1 sur l’objet settings runtime.
+#[cfg(windows)]
+fn force_tutorials_completed_runtime(
+    process: *mut std::ffi::c_void,
+    image: u32,
+) -> Result<&'static str, String> {
+    let Some(obj) = read_u32_at(process, image as u64 + SETTINGS_PTR_RVA as u64) else {
+        return Err("settings ptr illisible".into());
+    };
+    if obj < 0x10000 || (obj & 3) != 0 {
+        return Err(format!("settings ptr invalide 0x{obj:X}"));
+    }
+    let mut shop = [0u8; 1];
+    let mut armory = [0u8; 1];
+    let _ = read_exact(process, obj as u64 + SETTINGS_OBJ_SHOP_TUTO, &mut shop);
+    let _ = read_exact(process, obj as u64 + SETTINGS_OBJ_ARMORY_TUTO, &mut armory);
+    if shop[0] == 1 && armory[0] == 1 {
+        return Ok("déjà ok");
+    }
+    if write_exact(process, obj as u64 + SETTINGS_OBJ_SHOP_TUTO, &[1]).is_err()
+        || write_exact(process, obj as u64 + SETTINGS_OBJ_ARMORY_TUTO, &[1]).is_err()
+    {
+        return Err(format!("écriture tuto refusée (code {})", last_error()));
+    }
+    Ok("ok")
+}
+
+#[cfg(not(windows))]
+fn force_tutorials_completed_runtime(
+    _process: *mut std::ffi::c_void,
+    _image: u32,
+) -> Result<&'static str, String> {
+    Err("Windows uniquement".into())
 }
 
 #[cfg(windows)]
@@ -6237,6 +6302,10 @@ fn spawn_fps_mouse_watcher(app: AppHandle) {
                 Ok(s) => append_log(&app, &format!("fps-mouse: settings gyro {s}")),
                 Err(e) => append_log(&app, &format!("fps-mouse: settings gyro KO: {e}")),
             }
+            match apply_settings_tutorials_done() {
+                Ok(s) => append_log(&app, &format!("fps-mouse: tutos {s}")),
+                Err(e) => append_log(&app, &format!("fps-mouse: tutos KO: {e}")),
+            }
 
             if raw_hwnd.is_some() {
                 append_log(&app, "fps-mouse: Raw Input OK (packer DX/DY + abs@2E3060)");
@@ -6431,6 +6500,12 @@ fn spawn_fps_mouse_watcher(app: AppHandle) {
                         Ok(()) => {
                             healed = true;
                             append_log(&app, "fps-mouse: heal OK (sites natifs)");
+                            match force_tutorials_completed_runtime(process, image) {
+                                Ok(s) => append_log(&app, &format!("fps-mouse: tutos runtime {s}")),
+                                Err(e) => {
+                                    append_log(&app, &format!("fps-mouse: tutos runtime KO: {e}"))
+                                }
+                            }
                         }
                         Err(e) => {
                             if hit_log_at.elapsed() >= Duration::from_secs(2) {
@@ -7441,6 +7516,10 @@ fn launch_game_exe(app: &AppHandle, game_path: &str, lobby: &LobbyConfig) -> Res
             ),
         ),
         Err(e) => append_log(app, &format!("langue settings.dat: {e}")),
+    }
+    match apply_settings_tutorials_done() {
+        Ok(msg) => append_log(app, &format!("tutos shop/armory complétés ({msg})")),
+        Err(e) => append_log(app, &format!("tutos settings.dat: {e}")),
     }
 
     let path = Path::new(game_path);
