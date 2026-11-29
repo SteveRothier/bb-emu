@@ -751,6 +751,7 @@ fn try_patch(
     let _ = clear_settings_gyro_flag();
     let _ = apply_settings_tutorials_done();
     let _ = force_tutorials_completed_runtime(process.0, image);
+    let _ = install_currency_hook(process.0, image);
     if let Ok(mut g) = FPS_LOOK_STATE.lock() {
         *g = Some((pid, image));
     }
@@ -4969,6 +4970,150 @@ fn force_tutorials_completed_runtime(
     Err("Windows uniquement".into())
 }
 
+/// AttrMgr::GetValue (thiscall) — or=`coin` / diamants=`diamond`.
+const ATTR_GET_VALUE_RVA: u32 = 0x246800;
+const ATTR_GET_INDEX_RVA: u32 = 0x245D50;
+const ATTR_STR_COIN_RVA: u32 = 0x8376E8;
+const ATTR_STR_DIAMOND_RVA: u32 = 0x8376E0;
+const CURRENCY_GOLD: u32 = 999_999;
+const CURRENCY_DIAMONDS: u32 = 9_999;
+
+/// Hook GetValue : `coin` → 999999, `diamond` → 9999 (affichage + checks achat).
+#[cfg(windows)]
+fn install_currency_hook(
+    process: *mut std::ffi::c_void,
+    image: u32,
+) -> Result<&'static str, String> {
+    const SITE_LEN: usize = 7;
+    let site = image.wrapping_add(ATTR_GET_VALUE_RVA);
+    let mut cur = [0u8; SITE_LEN];
+    if read_bytes(process, site as u64, &mut cur).is_err() {
+        return Err(format!("lecture GetValue refusée (code {})", last_error()));
+    }
+    if cur[0] == 0xE9 {
+        return Ok("déjà hooké");
+    }
+    let expect = [0x55u8, 0x8B, 0xEC, 0x56, 0x8B, 0x75, 0x08];
+    if cur != expect {
+        return Err(format!(
+            "octets GetValue inattendus: {}",
+            hex_bytes(&cur)
+        ));
+    }
+
+    let cave_ptr = unsafe {
+        VirtualAllocEx(
+            process,
+            std::ptr::null_mut(),
+            0x1000,
+            0x3000,
+            0x40,
+        )
+    };
+    if cave_ptr.is_null() {
+        return Err(format!(
+            "VirtualAllocEx currency refusé (code {})",
+            last_error()
+        ));
+    }
+    let cave = cave_ptr as u32;
+    let trampoline = cave + 0x80;
+    let str_coin = image.wrapping_add(ATTR_STR_COIN_RVA);
+    let str_diamond = image.wrapping_add(ATTR_STR_DIAMOND_RVA);
+    let get_index = image.wrapping_add(ATTR_GET_INDEX_RVA);
+    let resume = site.wrapping_add(SITE_LEN as u32);
+
+    // Hook (thiscall ecx=AttrMgr, stdcall args index, playerId) :
+    //  compare index à get_index("coin"|"diamond") ; sinon trampoline original.
+    let mut code: Vec<u8> = Vec::with_capacity(0x80);
+    code.extend_from_slice(&[0x55, 0x8B, 0xEC]); // push ebp; mov ebp, esp
+    code.extend_from_slice(&[0x56, 0x57]); // push esi; push edi
+    code.extend_from_slice(&[0x8B, 0xF9]); // mov edi, ecx
+    code.extend_from_slice(&[0x8B, 0x75, 0x08]); // mov esi, [ebp+8] index
+
+    // coin?
+    code.push(0x68);
+    code.extend_from_slice(&str_coin.to_le_bytes());
+    code.extend_from_slice(&[0x8B, 0xCF]); // mov ecx, edi
+    let coin_call = cave + code.len() as u32;
+    code.push(0xE8);
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    code.extend_from_slice(&[0x3B, 0xC6]); // cmp eax, esi
+    code.extend_from_slice(&[0x75, 0x0B]); // skip mov eax + ret 8
+    code.push(0xB8);
+    code.extend_from_slice(&CURRENCY_GOLD.to_le_bytes());
+    code.extend_from_slice(&[0x5F, 0x5E, 0x5D, 0xC2, 0x08, 0x00]); // pop; ret 8
+
+    // diamond?
+    code.push(0x68);
+    code.extend_from_slice(&str_diamond.to_le_bytes());
+    code.extend_from_slice(&[0x8B, 0xCF]);
+    let dia_call = cave + code.len() as u32;
+    code.push(0xE8);
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    code.extend_from_slice(&[0x3B, 0xC6]);
+    code.extend_from_slice(&[0x75, 0x0B]); // skip mov eax + ret 8
+    code.push(0xB8);
+    code.extend_from_slice(&CURRENCY_DIAMONDS.to_le_bytes());
+    code.extend_from_slice(&[0x5F, 0x5E, 0x5D, 0xC2, 0x08, 0x00]);
+
+    // fallback → trampoline
+    code.extend_from_slice(&[0x8B, 0xCF]); // mov ecx, edi
+    code.extend_from_slice(&[0x5F, 0x5E, 0x5D]); // pop edi; pop esi; pop ebp
+    let fb_jmp = cave + code.len() as u32;
+    code.push(0xE9);
+    code.extend_from_slice(&[0, 0, 0, 0]);
+
+    let coin_off = (coin_call - cave + 1) as usize;
+    let dia_off = (dia_call - cave + 1) as usize;
+    let fb_off = (fb_jmp - cave + 1) as usize;
+    code[coin_off..coin_off + 4].copy_from_slice(&enc_rel32(coin_call, get_index));
+    code[dia_off..dia_off + 4].copy_from_slice(&enc_rel32(dia_call, get_index));
+    code[fb_off..fb_off + 4].copy_from_slice(&enc_rel32(fb_jmp, trampoline));
+
+    while code.len() < 0x80 {
+        code.push(0xCC);
+    }
+
+    // Trampoline: original 7 bytes + jmp resume
+    let mut tramp = Vec::with_capacity(16);
+    tramp.extend_from_slice(&expect);
+    tramp.push(0xE9);
+    tramp.extend_from_slice(&enc_rel32(trampoline + 7, resume));
+
+    write_exact(process, cave as u64, &code).map_err(|_| {
+        format!("écriture cave currency refusée (code {})", last_error())
+    })?;
+    write_exact(process, trampoline as u64, &tramp).map_err(|_| {
+        format!("écriture trampoline currency refusée (code {})", last_error())
+    })?;
+
+    let mut hook = [0x90u8; SITE_LEN];
+    hook[0] = 0xE9;
+    hook[1..5].copy_from_slice(&enc_rel32(site, cave));
+    // 2 NOPs for remaining of 7-byte steal
+    let page_base = (site as u64) & !0xFFF;
+    let mut old = 0u32;
+    if unsafe { VirtualProtectEx(process, page_base, 0x1000, 0x40, &mut old) } == 0 {
+        return Err(format!(
+            "protection GetValue refusée (code {})",
+            last_error()
+        ));
+    }
+    let wrote = write_exact(process, site as u64, &hook);
+    unsafe { VirtualProtectEx(process, page_base, 0x1000, old, &mut old) };
+    wrote.map_err(|_| format!("écriture hook currency refusée (code {})", last_error()))?;
+    Ok("ok")
+}
+
+#[cfg(not(windows))]
+fn install_currency_hook(
+    _process: *mut std::ffi::c_void,
+    _image: u32,
+) -> Result<&'static str, String> {
+    Err("Windows uniquement".into())
+}
+
 #[cfg(windows)]
 #[allow(dead_code)]
 fn arm_identity_horizon(process: *mut std::ffi::c_void, image: u32) -> Result<(), String> {
@@ -6504,6 +6649,14 @@ fn spawn_fps_mouse_watcher(app: AppHandle) {
                                 Ok(s) => append_log(&app, &format!("fps-mouse: tutos runtime {s}")),
                                 Err(e) => {
                                     append_log(&app, &format!("fps-mouse: tutos runtime KO: {e}"))
+                                }
+                            }
+                            match install_currency_hook(process, image) {
+                                Ok(s) => {
+                                    append_log(&app, &format!("fps-mouse: currency hook {s}"))
+                                }
+                                Err(e) => {
+                                    append_log(&app, &format!("fps-mouse: currency hook KO: {e}"))
                                 }
                             }
                         }
