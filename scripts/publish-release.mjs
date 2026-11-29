@@ -65,22 +65,33 @@ function releaseExists() {
 }
 
 const notes = process.env.BB_EMU_RELEASE_NOTES || `BB EMU ${version}`;
+const notesFile = path.join(root, `.release-notes-${version}.tmp`);
+fs.writeFileSync(notesFile, notes, "utf8");
 
-if (releaseExists()) {
-  console.log(`Release ${tag} existe déjà — mise à jour des assets…`);
-  gh(["release", "upload", tag, ...assets, "--clobber"]);
-} else {
-  console.log(`Création release ${tag}…`);
-  gh([
-    "release",
-    "create",
-    tag,
-    "--title",
-    `BB EMU ${version}`,
-    "--notes",
-    notes,
-    ...assets,
-  ]);
+try {
+  if (releaseExists()) {
+    console.log(`Release ${tag} existe déjà — mise à jour des assets…`);
+    gh(["release", "upload", tag, ...assets, "--clobber"]);
+  } else {
+    console.log(`Création release ${tag}…`);
+    // --notes-file : évite de casser le shell / l'upload si notes multilignes
+    gh([
+      "release",
+      "create",
+      tag,
+      "--title",
+      `BB EMU ${version}`,
+      "--notes-file",
+      notesFile,
+      ...assets,
+    ]);
+  }
+} finally {
+  try {
+    fs.unlinkSync(notesFile);
+  } catch {
+    // ignore
+  }
 }
 
 console.log(`OK → https://github.com/SteveRothier/bb-emu/releases/tag/${tag}`);
