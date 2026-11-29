@@ -752,12 +752,18 @@ fn try_patch(
     let _ = apply_settings_tutorials_done();
     let _ = force_tutorials_completed_runtime(process.0, image);
     let _ = force_max_level_runtime(process.0, image);
-    let _ = install_currency_hook(process.0, image);
+    CURRENCY_HOOK_CAVE.store(0, Ordering::Relaxed);
+    let skills = force_max_skills_runtime(process.0, image)
+        .unwrap_or_else(|e| format!("skills KO: {e}"));
+    let currency = match install_currency_hook(process.0, image) {
+        Ok(s) => s.to_string(),
+        Err(e) => format!("currency KO: {e}"),
+    };
     if let Ok(mut g) = FPS_LOOK_STATE.lock() {
         *g = Some((pid, image));
     }
     PatchTry::Done(format!(
-        "pid={pid} base=0x{image:X} site={}",
+        "pid={pid} base=0x{image:X} site={} {skills} currency={currency}",
         hex_bytes(&site)
     ))
 }
@@ -5044,15 +5050,196 @@ fn force_max_level_runtime(
     Err("Windows uniquement".into())
 }
 
-/// AttrMgr::GetValue (thiscall) — or=`coin` / diamants=`diamond` / xp.
+/// Lit une C-string distante (max 96 octets).
+#[cfg(windows)]
+fn read_remote_cstring(process: *mut std::ffi::c_void, addr: u64) -> Option<String> {
+    if addr < 0x10000 {
+        return None;
+    }
+    let mut buf = [0u8; 96];
+    if read_bytes(process, addr, &mut buf).is_err() {
+        return None;
+    }
+    let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    if n == 0 || !buf[..n].iter().all(|&b| (0x20..=0x7E).contains(&b)) {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+}
+
+/// Parcourt la std::map AttrMgr (+0x70) et collecte `(index, max)` pour `*_Tier*`.
+/// Max lu depuis def+0xD0 (Tier1=5, Tier2=10, Tier3=16, Tier4=25).
+#[cfg(windows)]
+fn collect_class_skills(
+    process: *mut std::ffi::c_void,
+    mgr: u32,
+) -> Vec<(u32, u32)> {
+    let Some(head) = read_u32_at(process, mgr as u64 + ATTR_MAP_OFF) else {
+        return Vec::new();
+    };
+    if head < 0x10000 || (head & 3) != 0 {
+        return Vec::new();
+    }
+    let Some(root) = read_u32_at(process, head as u64 + 4) else {
+        return Vec::new();
+    };
+    let defs = read_u32_at(process, mgr as u64 + ATTR_DEFS_OFF).unwrap_or(0);
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    let mut guard = 0usize;
+    while let Some(node) = stack.pop() {
+        guard += 1;
+        if guard > 4096 || node < 0x10000 || (node & 3) != 0 || node == head {
+            continue;
+        }
+        let mut isnil = [0u8; 1];
+        if read_exact(process, node as u64 + 0x0D, &mut isnil).is_err() || isnil[0] != 0 {
+            continue;
+        }
+        if let Some(left) = read_u32_at(process, node as u64) {
+            stack.push(left);
+        }
+        if let Some(right) = read_u32_at(process, node as u64 + 8) {
+            stack.push(right);
+        }
+        let Some(str_ptr) = read_u32_at(process, node as u64 + 0x10) else {
+            continue;
+        };
+        let Some(name) = read_remote_cstring(process, str_ptr as u64) else {
+            continue;
+        };
+        if !name.contains("_Tier") {
+            continue;
+        }
+        let Some(idx) = read_u32_at(process, node as u64 + 0x14) else {
+            continue;
+        };
+        if idx >= 0x2000 {
+            continue;
+        }
+        let mut max_val = CLASS_SKILL_FALLBACK_MAX;
+        if defs >= 0x10000 && (defs & 3) == 0 {
+            if let Some(def) = read_u32_at(process, defs as u64 + idx as u64 * 4) {
+                if def >= 0x10000 && (def & 3) == 0 {
+                    if let Some(m) = read_u32_at(process, def as u64 + ATTR_DEF_MAX_OFF) {
+                        if (1..=64).contains(&m) {
+                            max_val = m;
+                        }
+                    }
+                }
+            }
+        }
+        out.push((idx, max_val));
+    }
+    out.sort_unstable_by_key(|(i, _)| *i);
+    out.dedup_by_key(|(i, _)| *i);
+    out
+}
+
+#[cfg(windows)]
+fn class_skills_value_base(process: *mut std::ffi::c_void, mgr: u32) -> Option<u32> {
+    let val_begin = read_u32_at(process, mgr as u64 + ATTR_VAL_VEC_OFF)?;
+    if val_begin < 0x10000 {
+        return None;
+    }
+    // Couche 0 : *[begin] = tableau de slots stride 24.
+    let data = read_u32_at(process, val_begin as u64).unwrap_or(0);
+    if data >= 0x10000 && (data & 3) == 0 {
+        Some(data)
+    } else {
+        Some(val_begin)
+    }
+}
+
+#[cfg(windows)]
+fn build_skill_table_blob(skills: &[(u32, u32)]) -> Vec<u8> {
+    let n = skills.len().min(64) as u32;
+    let mut blob = Vec::with_capacity(4 + 64 * 8);
+    blob.extend_from_slice(&n.to_le_bytes());
+    for &(idx, max_val) in skills.iter().take(64) {
+        blob.extend_from_slice(&idx.to_le_bytes());
+        blob.extend_from_slice(&max_val.to_le_bytes());
+    }
+    blob
+}
+
+/// Force toutes les compétences de classe (`*_Tier*`) au max (def+0xD0).
+#[cfg(windows)]
+fn force_max_skills_runtime(
+    process: *mut std::ffi::c_void,
+    image: u32,
+) -> Result<String, String> {
+    let Some(mgr) = read_u32_at(process, image as u64 + ATTR_MGR_PTR_RVA as u64) else {
+        return Err("AttrMgr ptr illisible".into());
+    };
+    if mgr < 0x10000 || (mgr & 3) != 0 {
+        return Err(format!("AttrMgr ptr invalide 0x{mgr:X}"));
+    }
+
+    let skills = collect_class_skills(process, mgr);
+    if skills.is_empty() {
+        return Err("aucune skill *_Tier* dans la map AttrMgr".into());
+    }
+
+    let Some(data) = class_skills_value_base(process, mgr) else {
+        return Err("vecteur valeurs AttrMgr invalide".into());
+    };
+    let mut written = 0u32;
+
+    for &(idx, max_val) in &skills {
+        let slot = data as u64 + idx as u64 * ATTR_SLOT_STRIDE;
+        if write_exact(process, slot, &max_val.to_le_bytes()).is_ok() {
+            written += 1;
+        }
+    }
+
+    // Rafraîchit la table du hook GetValue si déjà installé.
+    let cave = CURRENCY_HOOK_CAVE.load(Ordering::Relaxed);
+    if cave >= 0x10000 {
+        let _ = write_exact(
+            process,
+            (cave + CURRENCY_SKILL_TBL_OFF) as u64,
+            &build_skill_table_blob(&skills),
+        );
+    }
+
+    Ok(format!(
+        "ok skills={} written={}",
+        skills.len(),
+        written
+    ))
+}
+
+#[cfg(not(windows))]
+fn force_max_skills_runtime(
+    _process: *mut std::ffi::c_void,
+    _image: u32,
+) -> Result<String, String> {
+    Err("Windows uniquement".into())
+}
+
+/// AttrMgr::GetValue (thiscall) — or / diamants / xp / skillpoint / skills classe.
 const ATTR_GET_VALUE_RVA: u32 = 0x246800;
 const ATTR_GET_INDEX_RVA: u32 = 0x245D50;
+const ATTR_MGR_PTR_RVA: u32 = 0x9A1B4C;
 const ATTR_STR_COIN_RVA: u32 = 0x8376E8;
 const ATTR_STR_DIAMOND_RVA: u32 = 0x8376E0;
 const ATTR_STR_XP_RVA: u32 = 0x82FC98;
+const ATTR_STR_SKILLPOINT_RVA: u32 = 0x83829C;
 const CURRENCY_GOLD: u32 = 999_999;
 const CURRENCY_DIAMONDS: u32 = 9_999;
 const CURRENCY_XP: u32 = 9_999_999;
+const CURRENCY_SKILLPOINTS: u32 = 999;
+/// Fallback si def+0xD0 illisible (Tier1 typique).
+const CLASS_SKILL_FALLBACK_MAX: u32 = 5;
+const ATTR_MAP_OFF: u64 = 0x70;
+const ATTR_DEFS_OFF: u64 = 0x64;
+const ATTR_VAL_VEC_OFF: u64 = 0x9C;
+const ATTR_DEF_MAX_OFF: u64 = 0xD0;
+const ATTR_SLOT_STRIDE: u64 = 24;
+const CURRENCY_SKILL_TBL_OFF: u32 = 0x120;
+/// Cave VirtualAllocEx du hook GetValue (0 = pas encore installé).
+static CURRENCY_HOOK_CAVE: AtomicU32 = AtomicU32::new(0);
 
 /// LevelingManager (`*[image+0x99F3A0]`) — distinct de settings `+0x99F3C0`.
 /// `+0x04` table seuils, `+0x08` XP, `+0x0C` niveau (GetPlayerLevel HUD).
@@ -5064,22 +5251,93 @@ const LEVELING_TABLE_BEGIN: u64 = 0x24;
 const LEVELING_TABLE_END: u64 = 0x28;
 const LEVELING_FALLBACK_MAX: u32 = 50;
 
-/// Hook GetValue : `coin`/`diamond`/`xp` → montants forcé (affichage + checks).
+/// Récupère l'adresse cave depuis le jmp E9 en tête de GetValue.
+#[cfg(windows)]
+fn currency_hook_cave_from_site(site: u32, site_bytes: &[u8; 7]) -> u32 {
+    if site_bytes[0] != 0xE9 {
+        return 0;
+    }
+    let rel = i32::from_le_bytes([
+        site_bytes[1],
+        site_bytes[2],
+        site_bytes[3],
+        site_bytes[4],
+    ]);
+    (site as i64 + 5 + i64::from(rel)) as u32
+}
+
+/// True si la cave utilise le format paires (idx,max) : `add edx, 8`.
+#[cfg(windows)]
+fn currency_cave_is_pair_format(process: *mut std::ffi::c_void, cave: u32) -> bool {
+    let mut buf = [0u8; 0x100];
+    if read_bytes(process, cave as u64, &mut buf).is_err() {
+        return false;
+    }
+    buf.windows(3).any(|w| w == [0x83, 0xC2, 0x08])
+}
+
+/// Hook GetValue : coin/diamond/xp/skillpoint + paires (idx, max) skills classe.
+///
+/// Important : GetValue natif renvoie 0 pour les `*_Tier*` (indices hors vecteur
+/// de valeurs alloué). L'UI lit GetValue → le hook DOIT renvoyer le max.
 #[cfg(windows)]
 fn install_currency_hook(
     process: *mut std::ffi::c_void,
     image: u32,
 ) -> Result<&'static str, String> {
     const SITE_LEN: usize = 7;
+    const CODE_CAP: u32 = 0x100;
+    const TRAMP_OFF: u32 = 0x100;
     let site = image.wrapping_add(ATTR_GET_VALUE_RVA);
     let mut cur = [0u8; SITE_LEN];
     if read_bytes(process, site as u64, &mut cur).is_err() {
         return Err(format!("lecture GetValue refusée (code {})", last_error()));
     }
-    if cur[0] == 0xE9 {
-        return Ok("déjà hooké");
-    }
+
+    let skills = read_u32_at(process, image as u64 + ATTR_MGR_PTR_RVA as u64)
+        .filter(|&m| m >= 0x10000 && (m & 3) == 0)
+        .map(|m| collect_class_skills(process, m))
+        .unwrap_or_default();
+    let skill_blob = build_skill_table_blob(&skills);
+    let n = skills.len().min(64) as u32;
     let expect = [0x55u8, 0x8B, 0xEC, 0x56, 0x8B, 0x75, 0x08];
+
+    if cur[0] == 0xE9 {
+        let mut cave = CURRENCY_HOOK_CAVE.load(Ordering::Relaxed);
+        if cave < 0x10000 {
+            cave = currency_hook_cave_from_site(site, &cur);
+            if cave >= 0x10000 {
+                CURRENCY_HOOK_CAVE.store(cave, Ordering::Relaxed);
+            }
+        }
+        if cave >= 0x10000 && currency_cave_is_pair_format(process, cave) {
+            write_exact(process, (cave + CURRENCY_SKILL_TBL_OFF) as u64, &skill_blob)
+                .map_err(|_| {
+                    format!("refresh table skills refusée (code {})", last_error())
+                })?;
+            return Ok(if n > 0 {
+                "refresh skills"
+            } else {
+                "déjà hooké (skills vides)"
+            });
+        }
+        // Ancien hook (idx seuls / max=1) ou cave inconnue → réinstalle.
+        let page_base = (site as u64) & !0xFFF;
+        let mut old = 0u32;
+        if unsafe { VirtualProtectEx(process, page_base, 0x1000, 0x40, &mut old) } == 0 {
+            return Err(format!(
+                "protection GetValue (reinstall) refusée (code {})",
+                last_error()
+            ));
+        }
+        let restored = write_exact(process, site as u64, &expect);
+        unsafe { VirtualProtectEx(process, page_base, 0x1000, old, &mut old) };
+        restored.map_err(|_| {
+            format!("restore GetValue refusée (code {})", last_error())
+        })?;
+        CURRENCY_HOOK_CAVE.store(0, Ordering::Relaxed);
+        cur = expect;
+    }
     if cur != expect {
         return Err(format!(
             "octets GetValue inattendus: {}",
@@ -5103,29 +5361,30 @@ fn install_currency_hook(
         ));
     }
     let cave = cave_ptr as u32;
-    let trampoline = cave + 0xC0;
+    let trampoline = cave + TRAMP_OFF;
+    let skill_tbl = cave + CURRENCY_SKILL_TBL_OFF;
     let str_coin = image.wrapping_add(ATTR_STR_COIN_RVA);
     let str_diamond = image.wrapping_add(ATTR_STR_DIAMOND_RVA);
     let str_xp = image.wrapping_add(ATTR_STR_XP_RVA);
+    let str_sp = image.wrapping_add(ATTR_STR_SKILLPOINT_RVA);
     let get_index = image.wrapping_add(ATTR_GET_INDEX_RVA);
     let resume = site.wrapping_add(SITE_LEN as u32);
 
-    // Hook (thiscall ecx=AttrMgr) : coin / diamond / xp, sinon trampoline.
-    let mut code: Vec<u8> = Vec::with_capacity(0xC0);
+    let mut code: Vec<u8> = Vec::with_capacity(CODE_CAP as usize);
     code.extend_from_slice(&[0x55, 0x8B, 0xEC]); // push ebp; mov ebp, esp
     code.extend_from_slice(&[0x56, 0x57]); // push esi; push edi
     code.extend_from_slice(&[0x8B, 0xF9]); // mov edi, ecx
-    code.extend_from_slice(&[0x8B, 0x75, 0x08]); // mov esi, [ebp+8] index
+    code.extend_from_slice(&[0x8B, 0x75, 0x08]); // mov esi, [ebp+8]
 
     let emit_key = |code: &mut Vec<u8>, cave: u32, key: u32, value: u32| -> u32 {
         code.push(0x68);
         code.extend_from_slice(&key.to_le_bytes());
-        code.extend_from_slice(&[0x8B, 0xCF]); // mov ecx, edi
+        code.extend_from_slice(&[0x8B, 0xCF]);
         let call_at = cave + code.len() as u32;
         code.push(0xE8);
         code.extend_from_slice(&[0, 0, 0, 0]);
-        code.extend_from_slice(&[0x3B, 0xC6]); // cmp eax, esi
-        code.extend_from_slice(&[0x75, 0x0B]); // skip mov+ret
+        code.extend_from_slice(&[0x3B, 0xC6]);
+        code.extend_from_slice(&[0x75, 0x0B]);
         code.push(0xB8);
         code.extend_from_slice(&value.to_le_bytes());
         code.extend_from_slice(&[0x5F, 0x5E, 0x5D, 0xC2, 0x08, 0x00]);
@@ -5135,22 +5394,61 @@ fn install_currency_hook(
     let coin_call = emit_key(&mut code, cave, str_coin, CURRENCY_GOLD);
     let dia_call = emit_key(&mut code, cave, str_diamond, CURRENCY_DIAMONDS);
     let xp_call = emit_key(&mut code, cave, str_xp, CURRENCY_XP);
+    let sp_call = emit_key(&mut code, cave, str_sp, CURRENCY_SKILLPOINTS);
 
+    // Table skills : count @skill_tbl, puis paires (idx, max) @+4
+    code.push(0x53); // push ebx
+    code.push(0xBB);
+    code.extend_from_slice(&skill_tbl.to_le_bytes()); // mov ebx, imm32
+    code.extend_from_slice(&[0x8B, 0x0B]); // mov ecx, [ebx]
+    code.extend_from_slice(&[0x85, 0xC9]); // test ecx, ecx
+    let jz_no_sk = code.len();
+    code.extend_from_slice(&[0x74, 0x00]); // jz patch
+    code.extend_from_slice(&[0x8D, 0x53, 0x04]); // lea edx, [ebx+4]
+    // loop: mov eax,[edx]; add edx,8; cmp eax,esi; je hit; dec ecx; jnz loop
+    let loop_at = code.len();
+    code.extend_from_slice(&[0x8B, 0x02]); // mov eax, [edx]
+    code.extend_from_slice(&[0x83, 0xC2, 0x08]); // add edx, 8
+    code.extend_from_slice(&[0x3B, 0xC6]); // cmp eax, esi
+    let je_hit = code.len();
+    code.extend_from_slice(&[0x74, 0x00]); // je patch
+    code.extend_from_slice(&[0x49]); // dec ecx
+    code.extend_from_slice(&[0x75]); // jnz
+    let jnz_rel = (loop_at as isize - (code.len() as isize + 1)) as i8;
+    code.push(jnz_rel as u8);
+    // no hit
+    let no_sk_target = code.len();
+    code.push(0x5B); // pop ebx
     // fallback → trampoline
-    code.extend_from_slice(&[0x8B, 0xCF]); // mov ecx, edi
-    code.extend_from_slice(&[0x5F, 0x5E, 0x5D]); // pop edi; pop esi; pop ebp
+    code.extend_from_slice(&[0x8B, 0xCF]);
+    code.extend_from_slice(&[0x5F, 0x5E, 0x5D]);
     let fb_jmp = cave + code.len() as u32;
     code.push(0xE9);
     code.extend_from_slice(&[0, 0, 0, 0]);
+    // hit: max = [edx-4]
+    let hit_at = code.len();
+    code.push(0x5B); // pop ebx
+    code.extend_from_slice(&[0x8B, 0x42, 0xFC]); // mov eax, [edx-4]
+    code.extend_from_slice(&[0x5F, 0x5E, 0x5D, 0xC2, 0x08, 0x00]);
 
-    for call_at in [coin_call, dia_call, xp_call] {
+    // patch jz / je
+    code[jz_no_sk + 1] = (no_sk_target - (jz_no_sk + 2)) as u8;
+    code[je_hit + 1] = (hit_at - (je_hit + 2)) as u8;
+
+    for call_at in [coin_call, dia_call, xp_call, sp_call] {
         let off = (call_at - cave + 1) as usize;
         code[off..off + 4].copy_from_slice(&enc_rel32(call_at, get_index));
     }
     let fb_off = (fb_jmp - cave + 1) as usize;
     code[fb_off..fb_off + 4].copy_from_slice(&enc_rel32(fb_jmp, trampoline));
 
-    while code.len() < 0xC0 {
+    if code.len() > CODE_CAP as usize {
+        return Err(format!(
+            "cave currency trop grande ({})",
+            code.len()
+        ));
+    }
+    while code.len() < CODE_CAP as usize {
         code.push(0xCC);
     }
 
@@ -5164,6 +5462,9 @@ fn install_currency_hook(
     })?;
     write_exact(process, trampoline as u64, &tramp).map_err(|_| {
         format!("écriture trampoline currency refusée (code {})", last_error())
+    })?;
+    write_exact(process, skill_tbl as u64, &skill_blob).map_err(|_| {
+        format!("écriture table skills refusée (code {})", last_error())
     })?;
 
     let mut hook = [0x90u8; SITE_LEN];
@@ -5180,7 +5481,12 @@ fn install_currency_hook(
     let wrote = write_exact(process, site as u64, &hook);
     unsafe { VirtualProtectEx(process, page_base, 0x1000, old, &mut old) };
     wrote.map_err(|_| format!("écriture hook currency refusée (code {})", last_error()))?;
-    Ok("ok")
+    CURRENCY_HOOK_CAVE.store(cave, Ordering::Relaxed);
+    Ok(if n > 0 {
+        "ok"
+    } else {
+        "ok (sans skills map)"
+    })
 }
 
 #[cfg(not(windows))]
@@ -6405,11 +6711,15 @@ fn spawn_fps_mouse_watcher(app: AppHandle) {
             let mut session_on = false;
             let mut healed = false;
             let mut in_fps = false;
+            let mut skills_done = false;
             let mut hit_log_at = std::time::Instant::now();
             let mut last_fps_check = std::time::Instant::now()
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or_else(std::time::Instant::now);
             let mut last_alive_check = std::time::Instant::now();
+            let mut last_skills_try = std::time::Instant::now()
+                .checked_sub(Duration::from_secs(3))
+                .unwrap_or_else(std::time::Instant::now);
             let mut last_pid_image: Option<(u32, u32)> = None;
             let mut process: *mut std::ffi::c_void = std::ptr::null_mut();
             let mut hwnd_cache: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -6569,14 +6879,16 @@ fn spawn_fps_mouse_watcher(app: AppHandle) {
                     close_proc(&mut process);
                     in_fps = false;
                     healed = false;
+                    skills_done = false;
                     session_on = false;
                     hwnd_cache = std::ptr::null_mut();
+                    CURRENCY_HOOK_CAVE.store(0, Ordering::Relaxed);
                     last_pid_image = None;
                     continue;
                 };
 
                 if last_pid_image != Some((pid, image)) {
-                    if let Some((_, oi)) = last_pid_image {
+                    if let Some((old_pid, oi)) = last_pid_image {
                         if !process.is_null() {
                             uninstall_touch_hide_hook(process, oi);
                         }
@@ -6590,10 +6902,16 @@ fn spawn_fps_mouse_watcher(app: AppHandle) {
                             &mut cursor_captured,
                             "pid-change",
                         );
+                        // Nouveau process seulement — ne pas wipe si SizeChanged vient
+                        // d'installer le hook (None → Some).
+                        if old_pid != pid {
+                            CURRENCY_HOOK_CAVE.store(0, Ordering::Relaxed);
+                        }
                     }
                     close_proc(&mut process);
                     in_fps = false;
                     healed = false;
+                    skills_done = false;
                     session_on = false;
                     hwnd_cache = std::ptr::null_mut();
                     last_pid_image = Some((pid, image));
@@ -6631,10 +6949,53 @@ fn spawn_fps_mouse_watcher(app: AppHandle) {
                         }
                         in_fps = false;
                         healed = false;
+                        skills_done = false;
                         session_on = false;
                         hwnd_cache = std::ptr::null_mut();
+                        CURRENCY_HOOK_CAVE.store(0, Ordering::Relaxed);
                         last_pid_image = None;
                         continue;
+                    }
+                }
+
+                // Lobby / menu : skills UI = GetValue hook (natif renvoie 0 hors vecteur).
+                if !skills_done && last_skills_try.elapsed() >= Duration::from_secs(2) {
+                    last_skills_try = std::time::Instant::now();
+                    let skills_msg = force_max_skills_runtime(process, image);
+                    let hook_msg = install_currency_hook(process, image);
+                    let filled = matches!(&skills_msg, Ok(s) if {
+                        s.split_once("skills=").and_then(|(_, rest)| {
+                            let n: u32 = rest.split_whitespace().next()?.parse().ok()?;
+                            Some(n >= 40)
+                        }).unwrap_or(false)
+                    });
+                    let hooked = matches!(
+                        &hook_msg,
+                        Ok(s) if *s == "ok" || s.starts_with("refresh skills")
+                    );
+                    match &skills_msg {
+                        Ok(s) if filled && hooked => {
+                            skills_done = true;
+                            append_log(&app, &format!("fps-mouse: max skills {s}"));
+                        }
+                        Ok(s) if hit_log_at.elapsed() >= Duration::from_secs(5) => {
+                            hit_log_at = std::time::Instant::now();
+                            append_log(&app, &format!("fps-mouse: skills pending {s}"));
+                        }
+                        Err(e) if hit_log_at.elapsed() >= Duration::from_secs(5) => {
+                            hit_log_at = std::time::Instant::now();
+                            append_log(&app, &format!("fps-mouse: max skills KO: {e}"));
+                        }
+                        _ => {}
+                    }
+                    match &hook_msg {
+                        Ok(s) if skills_done || filled => {
+                            append_log(&app, &format!("fps-mouse: currency hook {s}"));
+                        }
+                        Err(e) if hit_log_at.elapsed() >= Duration::from_secs(5) => {
+                            append_log(&app, &format!("fps-mouse: currency hook KO: {e}"));
+                        }
+                        _ => {}
                     }
                 }
 
@@ -6732,6 +7093,12 @@ fn spawn_fps_mouse_watcher(app: AppHandle) {
                                 Ok(s) => append_log(&app, &format!("fps-mouse: max level {s}")),
                                 Err(e) => {
                                     append_log(&app, &format!("fps-mouse: max level KO: {e}"))
+                                }
+                            }
+                            match force_max_skills_runtime(process, image) {
+                                Ok(s) => append_log(&app, &format!("fps-mouse: max skills {s}")),
+                                Err(e) => {
+                                    append_log(&app, &format!("fps-mouse: max skills KO: {e}"))
                                 }
                             }
                             match install_currency_hook(process, image) {
