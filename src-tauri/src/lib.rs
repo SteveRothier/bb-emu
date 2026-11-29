@@ -751,6 +751,7 @@ fn try_patch(
     let _ = clear_settings_gyro_flag();
     let _ = apply_settings_tutorials_done();
     let _ = force_tutorials_completed_runtime(process.0, image);
+    let _ = force_max_level_runtime(process.0, image);
     let _ = install_currency_hook(process.0, image);
     if let Ok(mut g) = FPS_LOOK_STATE.lock() {
         *g = Some((pid, image));
@@ -4970,15 +4971,100 @@ fn force_tutorials_completed_runtime(
     Err("Windows uniquement".into())
 }
 
-/// AttrMgr::GetValue (thiscall) — or=`coin` / diamants=`diamond`.
+/// Force le niveau joueur au max (table de seuils XP du LevelingManager).
+#[cfg(windows)]
+fn force_max_level_runtime(
+    process: *mut std::ffi::c_void,
+    image: u32,
+) -> Result<String, String> {
+    let Some(mgr) = read_u32_at(process, image as u64 + LEVELING_PTR_RVA as u64) else {
+        return Err("leveling ptr illisible".into());
+    };
+    if mgr < 0x10000 || (mgr & 3) != 0 {
+        return Err(format!("leveling ptr invalide 0x{mgr:X}"));
+    }
+
+    let mut max_level = LEVELING_FALLBACK_MAX;
+    let mut max_xp = CURRENCY_XP;
+    if let Some(table) = read_u32_at(process, mgr as u64 + LEVELING_OBJ_TABLE) {
+        if table >= 0x10000 && (table & 3) == 0 {
+            if let (Some(begin), Some(end)) = (
+                read_u32_at(process, table as u64 + LEVELING_TABLE_BEGIN),
+                read_u32_at(process, table as u64 + LEVELING_TABLE_END),
+            ) {
+                if end > begin && (end - begin) % 8 == 0 {
+                    let count = (end - begin) / 8;
+                    if (1..=200).contains(&count) {
+                        max_level = count;
+                        // XP cumulée des deltas (entrée +4) pour rester cohérent.
+                        let mut sum = 0u32;
+                        let mut ok = true;
+                        for i in 0..count {
+                            let mut buf = [0u8; 4];
+                            let addr = begin as u64 + i as u64 * 8 + 4;
+                            if read_bytes(process, addr, &mut buf).is_err() {
+                                ok = false;
+                                break;
+                            }
+                            sum = sum.saturating_add(u32::from_le_bytes(buf));
+                        }
+                        if ok && sum > 0 {
+                            max_xp = sum;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cur_lvl = [0u8; 4];
+    let _ = read_exact(process, mgr as u64 + LEVELING_OBJ_LEVEL, &mut cur_lvl);
+    let cur = u32::from_le_bytes(cur_lvl);
+    if cur == max_level {
+        let mut cur_xp = [0u8; 4];
+        let _ = read_exact(process, mgr as u64 + LEVELING_OBJ_XP, &mut cur_xp);
+        if u32::from_le_bytes(cur_xp) >= max_xp {
+            return Ok(format!("déjà max={max_level}"));
+        }
+    }
+
+    if write_exact(process, mgr as u64 + LEVELING_OBJ_LEVEL, &max_level.to_le_bytes()).is_err()
+        || write_exact(process, mgr as u64 + LEVELING_OBJ_XP, &max_xp.to_le_bytes()).is_err()
+    {
+        return Err(format!("écriture niveau refusée (code {})", last_error()));
+    }
+    Ok(format!("ok level={max_level} xp={max_xp}"))
+}
+
+#[cfg(not(windows))]
+fn force_max_level_runtime(
+    _process: *mut std::ffi::c_void,
+    _image: u32,
+) -> Result<String, String> {
+    Err("Windows uniquement".into())
+}
+
+/// AttrMgr::GetValue (thiscall) — or=`coin` / diamants=`diamond` / xp.
 const ATTR_GET_VALUE_RVA: u32 = 0x246800;
 const ATTR_GET_INDEX_RVA: u32 = 0x245D50;
 const ATTR_STR_COIN_RVA: u32 = 0x8376E8;
 const ATTR_STR_DIAMOND_RVA: u32 = 0x8376E0;
+const ATTR_STR_XP_RVA: u32 = 0x82FC98;
 const CURRENCY_GOLD: u32 = 999_999;
 const CURRENCY_DIAMONDS: u32 = 9_999;
+const CURRENCY_XP: u32 = 9_999_999;
 
-/// Hook GetValue : `coin` → 999999, `diamond` → 9999 (affichage + checks achat).
+/// LevelingManager (`*[image+0x99F3A0]`) — distinct de settings `+0x99F3C0`.
+/// `+0x04` table seuils, `+0x08` XP, `+0x0C` niveau (GetPlayerLevel HUD).
+const LEVELING_PTR_RVA: u32 = 0x99F3A0;
+const LEVELING_OBJ_TABLE: u64 = 0x04;
+const LEVELING_OBJ_XP: u64 = 0x08;
+const LEVELING_OBJ_LEVEL: u64 = 0x0C;
+const LEVELING_TABLE_BEGIN: u64 = 0x24;
+const LEVELING_TABLE_END: u64 = 0x28;
+const LEVELING_FALLBACK_MAX: u32 = 50;
+
+/// Hook GetValue : `coin`/`diamond`/`xp` → montants forcé (affichage + checks).
 #[cfg(windows)]
 fn install_currency_hook(
     process: *mut std::ffi::c_void,
@@ -5017,45 +5103,38 @@ fn install_currency_hook(
         ));
     }
     let cave = cave_ptr as u32;
-    let trampoline = cave + 0x80;
+    let trampoline = cave + 0xC0;
     let str_coin = image.wrapping_add(ATTR_STR_COIN_RVA);
     let str_diamond = image.wrapping_add(ATTR_STR_DIAMOND_RVA);
+    let str_xp = image.wrapping_add(ATTR_STR_XP_RVA);
     let get_index = image.wrapping_add(ATTR_GET_INDEX_RVA);
     let resume = site.wrapping_add(SITE_LEN as u32);
 
-    // Hook (thiscall ecx=AttrMgr, stdcall args index, playerId) :
-    //  compare index à get_index("coin"|"diamond") ; sinon trampoline original.
-    let mut code: Vec<u8> = Vec::with_capacity(0x80);
+    // Hook (thiscall ecx=AttrMgr) : coin / diamond / xp, sinon trampoline.
+    let mut code: Vec<u8> = Vec::with_capacity(0xC0);
     code.extend_from_slice(&[0x55, 0x8B, 0xEC]); // push ebp; mov ebp, esp
     code.extend_from_slice(&[0x56, 0x57]); // push esi; push edi
     code.extend_from_slice(&[0x8B, 0xF9]); // mov edi, ecx
     code.extend_from_slice(&[0x8B, 0x75, 0x08]); // mov esi, [ebp+8] index
 
-    // coin?
-    code.push(0x68);
-    code.extend_from_slice(&str_coin.to_le_bytes());
-    code.extend_from_slice(&[0x8B, 0xCF]); // mov ecx, edi
-    let coin_call = cave + code.len() as u32;
-    code.push(0xE8);
-    code.extend_from_slice(&[0, 0, 0, 0]);
-    code.extend_from_slice(&[0x3B, 0xC6]); // cmp eax, esi
-    code.extend_from_slice(&[0x75, 0x0B]); // skip mov eax + ret 8
-    code.push(0xB8);
-    code.extend_from_slice(&CURRENCY_GOLD.to_le_bytes());
-    code.extend_from_slice(&[0x5F, 0x5E, 0x5D, 0xC2, 0x08, 0x00]); // pop; ret 8
+    let emit_key = |code: &mut Vec<u8>, cave: u32, key: u32, value: u32| -> u32 {
+        code.push(0x68);
+        code.extend_from_slice(&key.to_le_bytes());
+        code.extend_from_slice(&[0x8B, 0xCF]); // mov ecx, edi
+        let call_at = cave + code.len() as u32;
+        code.push(0xE8);
+        code.extend_from_slice(&[0, 0, 0, 0]);
+        code.extend_from_slice(&[0x3B, 0xC6]); // cmp eax, esi
+        code.extend_from_slice(&[0x75, 0x0B]); // skip mov+ret
+        code.push(0xB8);
+        code.extend_from_slice(&value.to_le_bytes());
+        code.extend_from_slice(&[0x5F, 0x5E, 0x5D, 0xC2, 0x08, 0x00]);
+        call_at
+    };
 
-    // diamond?
-    code.push(0x68);
-    code.extend_from_slice(&str_diamond.to_le_bytes());
-    code.extend_from_slice(&[0x8B, 0xCF]);
-    let dia_call = cave + code.len() as u32;
-    code.push(0xE8);
-    code.extend_from_slice(&[0, 0, 0, 0]);
-    code.extend_from_slice(&[0x3B, 0xC6]);
-    code.extend_from_slice(&[0x75, 0x0B]); // skip mov eax + ret 8
-    code.push(0xB8);
-    code.extend_from_slice(&CURRENCY_DIAMONDS.to_le_bytes());
-    code.extend_from_slice(&[0x5F, 0x5E, 0x5D, 0xC2, 0x08, 0x00]);
+    let coin_call = emit_key(&mut code, cave, str_coin, CURRENCY_GOLD);
+    let dia_call = emit_key(&mut code, cave, str_diamond, CURRENCY_DIAMONDS);
+    let xp_call = emit_key(&mut code, cave, str_xp, CURRENCY_XP);
 
     // fallback → trampoline
     code.extend_from_slice(&[0x8B, 0xCF]); // mov ecx, edi
@@ -5064,18 +5143,17 @@ fn install_currency_hook(
     code.push(0xE9);
     code.extend_from_slice(&[0, 0, 0, 0]);
 
-    let coin_off = (coin_call - cave + 1) as usize;
-    let dia_off = (dia_call - cave + 1) as usize;
+    for call_at in [coin_call, dia_call, xp_call] {
+        let off = (call_at - cave + 1) as usize;
+        code[off..off + 4].copy_from_slice(&enc_rel32(call_at, get_index));
+    }
     let fb_off = (fb_jmp - cave + 1) as usize;
-    code[coin_off..coin_off + 4].copy_from_slice(&enc_rel32(coin_call, get_index));
-    code[dia_off..dia_off + 4].copy_from_slice(&enc_rel32(dia_call, get_index));
     code[fb_off..fb_off + 4].copy_from_slice(&enc_rel32(fb_jmp, trampoline));
 
-    while code.len() < 0x80 {
+    while code.len() < 0xC0 {
         code.push(0xCC);
     }
 
-    // Trampoline: original 7 bytes + jmp resume
     let mut tramp = Vec::with_capacity(16);
     tramp.extend_from_slice(&expect);
     tramp.push(0xE9);
@@ -5091,7 +5169,6 @@ fn install_currency_hook(
     let mut hook = [0x90u8; SITE_LEN];
     hook[0] = 0xE9;
     hook[1..5].copy_from_slice(&enc_rel32(site, cave));
-    // 2 NOPs for remaining of 7-byte steal
     let page_base = (site as u64) & !0xFFF;
     let mut old = 0u32;
     if unsafe { VirtualProtectEx(process, page_base, 0x1000, 0x40, &mut old) } == 0 {
@@ -6649,6 +6726,12 @@ fn spawn_fps_mouse_watcher(app: AppHandle) {
                                 Ok(s) => append_log(&app, &format!("fps-mouse: tutos runtime {s}")),
                                 Err(e) => {
                                     append_log(&app, &format!("fps-mouse: tutos runtime KO: {e}"))
+                                }
+                            }
+                            match force_max_level_runtime(process, image) {
+                                Ok(s) => append_log(&app, &format!("fps-mouse: max level {s}")),
+                                Err(e) => {
+                                    append_log(&app, &format!("fps-mouse: max level KO: {e}"))
                                 }
                             }
                             match install_currency_hook(process, image) {
